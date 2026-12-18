@@ -41,7 +41,7 @@ button.icon { padding: 6px; display: grid; place-items: center; color: var(--mut
 button.icon:hover { background: var(--raised); color: var(--text); }
 button.icon svg { width: 17px; height: 17px; fill: currentColor; }
 
-input[type=text], input[type=number], input[type=time], select {
+input[type=text], input[type=password], input[type=number], input[type=time], select {
   font: inherit; color: var(--text);
   background: var(--bg);
   border: 1px solid var(--line); border-radius: 7px;
@@ -231,6 +231,7 @@ p.hint.sub { margin: 4px 0 0 24px; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .warn { margin: 12px 0 0; padding: 9px 12px; border-radius: 9px; background: var(--red-soft); color: var(--red); font-size: 12.5px; }
 .warn.soft { background: var(--accent-soft); color: var(--text); }
+#f-page-warn button { display: block; margin-top: 9px; }
 .actions .spacer { flex: 1; }
 
 .file { display: flex; gap: 12px; align-items: center; padding: 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line); }
@@ -252,6 +253,9 @@ p.hint.sub { margin: 4px 0 0 24px; }
 .field { margin-top: 14px; }
 .field > label { margin: 0 0 5px; }
 .pathrow { display: flex; gap: 8px; }
+.pathrow input { flex: 1; min-width: 0; }
+#login-dialog input[type=text], #login-dialog input[type=password] { width: 100%; margin-top: 8px; }
+#probe-status .primary { margin-top: 10px; }
 .path {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
   padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);

@@ -198,8 +198,42 @@ fn get_settings(m: Mgr) -> Settings {
 }
 
 #[tauri::command]
-fn set_settings(m: Mgr, settings: Settings) {
-    m.set_settings(settings)
+fn set_settings(app: tauri::AppHandle, m: Mgr, settings: Settings) -> Result<(), String> {
+    let login = settings.open_at_login;
+    m.set_settings(settings);
+    sync_open_at_login(&app, login)
+}
+
+fn sync_open_at_login(app: &tauri::AppHandle, on: bool) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let auto = app.autolaunch();
+    // Enabling again rewrites the entry, so it follows the app if it was moved.
+    let res = if on { auto.enable() } else if auto.is_enabled().unwrap_or(false) { auto.disable() } else { Ok(()) };
+    res.map_err(|e| format!("couldn't change Open at login: {e}"))
+}
+
+#[tauri::command]
+fn open_in_browser(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("not a web link".into());
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn sign_in(m: Mgr, id: String, user: String, password: String, remember: bool) -> Result<(), String> {
+    m.sign_in(&id, &user, &password, remember)
+}
+
+#[tauri::command]
+fn set_login(m: Mgr, url: String, user: String, password: String, remember: bool) -> Result<(), String> {
+    m.set_login(&url, &user, &password, remember)
+}
+
+#[tauri::command]
+fn set_download_limits(m: Mgr, id: String, connections: u32, speed_limit_kbps: u64) -> Result<(), String> {
+    m.set_download_limits(&id, connections, speed_limit_kbps)
 }
 
 #[tauri::command]
@@ -251,6 +285,9 @@ fn watch_clipboard(app: tauri::AppHandle, m: Arc<Manager>) {
     });
 }
 
+/// Passed when macOS starts Haul at login, so it starts in the menu bar without a window.
+const AT_LOGIN: &str = "--at-login";
+
 fn main() {
     // Launched by a browser as the extension's native host: relay and exit, no UI.
     if bridge::is_native_host_launch() {
@@ -263,6 +300,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![AT_LOGIN])))
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let m = Manager::new(app.handle().clone(), data_dir);
@@ -273,6 +311,13 @@ fn main() {
             bridge::serve(m.clone(), move || show_main_window(&handle));
             if let Some(w) = app.get_webview_window("main") {
                 ensure_on_screen(&w);
+                if !std::env::args().any(|a| a == AT_LOGIN) {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            if m.settings().open_at_login {
+                let _ = sync_open_at_login(app.handle(), true);
             }
             // Info.plist starts us without a Dock icon so it doesn't flash; bring it back if the
             // menu bar icon is off.
@@ -316,7 +361,11 @@ fn main() {
             disk_info,
             start_now,
             cancel_when_done,
-            answer_duplicate
+            answer_duplicate,
+            sign_in,
+            set_login,
+            open_in_browser,
+            set_download_limits
         ])
         .build(tauri::generate_context!())
         .expect("error while building Haul")

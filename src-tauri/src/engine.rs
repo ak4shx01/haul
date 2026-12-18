@@ -55,6 +55,8 @@ pub enum DlError {
     LinkExpired(String),
     /// The connection kept dropping: worth retrying on its own once the network is back.
     Network(String),
+    /// 401 with a WWW-Authenticate challenge: the site wants a username and password.
+    Login(String),
     Fatal(String),
 }
 
@@ -62,7 +64,7 @@ impl std::fmt::Display for DlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DlError::Cancelled => write!(f, "cancelled"),
-            DlError::LinkExpired(m) | DlError::Network(m) | DlError::Fatal(m) => write!(f, "{m}"),
+            DlError::LinkExpired(m) | DlError::Network(m) | DlError::Login(m) | DlError::Fatal(m) => write!(f, "{m}"),
         }
     }
 }
@@ -80,6 +82,10 @@ pub struct Health {
     /// allowed, as opposed to how many workers asked.
     pub streaming: AtomicUsize,
     pub peak: AtomicUsize,
+    /// Connections the user wants; can change mid-run. 0 = not set.
+    pub target: AtomicUsize,
+    /// Pinged when `target` goes up, so new connections start now rather than at the next ramp.
+    pub nudge: tokio::sync::Notify,
 }
 
 pub struct Probe {
@@ -87,6 +93,8 @@ pub struct Probe {
     pub resumable: bool,
     pub file_name: String,
     pub etag: Option<String>,
+    /// The link opens a web page rather than a file.
+    pub page: bool,
 }
 
 /// Asks for byte 0 only: a 206 with Content-Range proves the server supports ranges
@@ -120,12 +128,21 @@ pub async fn probe(client: &Client, url: &str, headers: &[(String, String)]) -> 
         .await
         .map_err(|e| DlError::Network(format!("could not connect: {}", root_cause(&e))))?;
     let status = resp.status();
+    if let Some(e) = login_needed(&resp) {
+        return Err(e);
+    }
     if is_refused(status) {
         return Err(DlError::LinkExpired(format!("server refused the link ({status})")));
     }
     if !status.is_success() {
         return Err(DlError::Fatal(format!("server returned {status}")));
     }
+    let attachment = resp
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("attachment"));
+    let page = is_html(&resp) && !attachment;
     let headers = resp.headers();
     let (size, resumable) = if status == StatusCode::PARTIAL_CONTENT {
         let total = headers
@@ -159,6 +176,7 @@ pub async fn probe(client: &Client, url: &str, headers: &[(String, String)]) -> 
         resumable,
         file_name: util::sanitize_filename(&name),
         etag,
+        page,
     })
 }
 
@@ -166,6 +184,32 @@ pub async fn probe(client: &Client, url: &str, headers: &[(String, String)]) -> 
 /// 400 is here because some signed-URL schemes answer an expired signature with it.
 fn is_refused(s: StatusCode) -> bool {
     matches!(s.as_u16(), 400 | 401 | 403 | 404 | 410)
+}
+
+/// A bare 401 is how some signed links say they expired; a real login prompt carries a challenge.
+fn login_needed(resp: &reqwest::Response) -> Option<DlError> {
+    if resp.status() != StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    let challenge = resp.headers().get(reqwest::header::WWW_AUTHENTICATE)?.to_str().ok()?;
+    if !challenge.trim_start().to_ascii_lowercase().starts_with("basic") {
+        let scheme = challenge.split_whitespace().next().unwrap_or("an unknown");
+        return Some(DlError::Fatal(format!("the site asks for a {scheme} sign-in, which Haul doesn't support")));
+    }
+    Some(DlError::Login(match realm_of(challenge) {
+        Some(r) => format!("{r} needs a username and password"),
+        None => "the site needs a username and password".into(),
+    }))
+}
+
+fn realm_of(challenge: &str) -> Option<String> {
+    let i = challenge.to_ascii_lowercase().find("realm=")?;
+    let rest = &challenge[i + 6..];
+    let realm = match rest.strip_prefix('"') {
+        Some(q) => q.split('"').next()?,
+        None => rest.split(',').next()?.trim(),
+    };
+    (!realm.is_empty()).then(|| realm.to_string())
 }
 
 fn is_html(resp: &reqwest::Response) -> bool {
@@ -219,8 +263,9 @@ pub struct Job {
     pub token: CancellationToken,
     pub resumable: bool,
     pub segments: Arc<Mutex<Vec<Arc<Segment>>>>,
-    /// Bytes/sec cap for this job's workers combined, 0 = unlimited.
+    /// Shared cap across all downloads, then this download's own.
     pub limiter: Arc<crate::manager::RateLimiter>,
+    pub own_limiter: Arc<crate::manager::RateLimiter>,
     pub health: Arc<Health>,
     pub headers: Vec<(String, String)>,
 }
@@ -278,6 +323,7 @@ pub fn start_workers(job: &Arc<Job>, set: &mut Workers, max: usize) -> usize {
 /// up to `target`, as long as the server hasn't throttled for twice that long.
 pub async fn drive(job: &Arc<Job>, initial: usize, target: usize, ramp_every: Duration) -> Result<(), DlError> {
     let mut failure: Option<DlError> = None;
+    job.health.target.store(target, Ordering::Release);
     // Normally one pass. A throttled worker can retire just as the last one exits,
     // stranding a range; another pass picks it up.
     loop {
@@ -302,8 +348,11 @@ pub async fn drive(job: &Arc<Job>, initial: usize, target: usize, ramp_every: Du
                 }
                 _ = tick.tick() => {
                     if !job.token.is_cancelled() {
-                        ramp_up(job, &mut set, target, ramp_every * 2);
+                        ramp_up(job, &mut set, ramp_every * 2);
                     }
+                }
+                _ = job.health.nudge.notified() => {
+                    while !job.token.is_cancelled() && grow(job, &mut set) {}
                 }
             }
         }
@@ -318,20 +367,33 @@ pub async fn drive(job: &Arc<Job>, initial: usize, target: usize, ramp_every: Du
     }
 }
 
-fn ramp_up(job: &Arc<Job>, set: &mut Workers, target: usize, quiet: Duration) {
+fn ramp_up(job: &Arc<Job>, set: &mut Workers, quiet: Duration) {
     let h = &job.health;
     let last = h.throttled_at.load(Ordering::Acquire);
     if last != 0 && util::now_ms().saturating_sub(last) < quiet.as_millis() as u64 {
         return;
     }
-    let live = h.workers.load(Ordering::Acquire);
-    if live >= target || h.retrying.load(Ordering::Acquire) > 0 {
+    if h.retrying.load(Ordering::Acquire) > 0 {
         return;
     }
-    if let Some(seg) = job.steal() {
-        h.workers.fetch_add(1, Ordering::AcqRel);
-        set.spawn(worker(job.clone(), seg));
+    grow(job, set);
+}
+
+/// One more connection if below target and there's a range big enough to split.
+fn grow(job: &Arc<Job>, set: &mut Workers) -> bool {
+    let h = &job.health;
+    if h.workers.load(Ordering::Acquire) >= h.target.load(Ordering::Acquire) {
+        return false;
     }
+    let Some(seg) = job.steal() else { return false };
+    h.workers.fetch_add(1, Ordering::AcqRel);
+    set.spawn(worker(job.clone(), seg));
+    true
+}
+
+fn over_target(job: &Job) -> bool {
+    let target = job.health.target.load(Ordering::Acquire);
+    target != 0 && job.health.workers.load(Ordering::Acquire) > target
 }
 
 async fn worker(job: Arc<Job>, mut seg: Arc<Segment>) -> Result<(), DlError> {
@@ -343,6 +405,9 @@ async fn worker(job: Arc<Job>, mut seg: Arc<Segment>) -> Result<(), DlError> {
                 seg.owned.store(false, Ordering::Release);
                 return Ok(());
             }
+        }
+        if over_target(&job) && try_retire(&job) {
+            return Ok(());
         }
         match job.steal() {
             Some(next) => seg = next,
@@ -407,6 +472,7 @@ async fn fetch_segment(job: &Job, seg: &Segment, proven: bool) -> Result<Fetched
                 }
                 msg
             }
+            Err(Attempt::Shed) => return Ok(Fetched::Yielded),
             Err(Attempt::Stop(e)) => return Err(e),
         };
         if seg.pos() > before {
@@ -439,6 +505,8 @@ enum Attempt {
     Retry(String, bool),
     /// 429/503, with the server's Retry-After if it sent one.
     Throttled(String, Option<Duration>),
+    /// The user lowered the connection count and this worker was retired.
+    Shed,
     Stop(DlError),
 }
 
@@ -453,6 +521,9 @@ async fn fetch_once(job: &Job, seg: &Segment, pos: u64, end: u64) -> Result<(), 
         _ = job.token.cancelled() => return Err(Attempt::Stop(DlError::Cancelled)),
     };
     let status = resp.status();
+    if let Some(e) = login_needed(&resp) {
+        return Err(Attempt::Stop(e));
+    }
     if is_refused(status) {
         return Err(Attempt::Stop(DlError::LinkExpired(format!(
             "server refused the link ({status}) — it may have expired; paste a fresh URL to continue"
@@ -503,11 +574,15 @@ async fn fetch_once(job: &Job, seg: &Segment, pos: u64, end: u64) -> Result<(), 
                 }
                 let n = (bytes.len() as u64).min(end - pos) as usize;
                 job.limiter.acquire(n as u64, &job.token).await;
+                job.own_limiter.acquire(n as u64, &job.token).await;
                 util::write_at(&job.file, &bytes[..n], pos)
                     .map_err(|e| Attempt::Stop(DlError::Fatal(format!("write failed: {e}"))))?;
                 seg.pos.fetch_add(n as u64, Ordering::AcqRel);
                 if n < bytes.len() {
                     return Ok(());
+                }
+                if over_target(job) && try_retire(job) {
+                    return Err(Attempt::Shed);
                 }
             }
             Some(Err(e)) => return Err(Attempt::Retry(root_cause(&e), true)),
@@ -693,6 +768,7 @@ mod tests {
             resumable: true,
             segments: segments.clone(),
             limiter: Arc::new(crate::manager::RateLimiter::new(0)),
+            own_limiter: Arc::new(crate::manager::RateLimiter::new(0)),
             health: Default::default(),
             headers: vec![],
         });
@@ -731,6 +807,7 @@ mod tests {
             resumable: true,
             segments: segments.clone(),
             limiter: Arc::new(crate::manager::RateLimiter::new(0)),
+            own_limiter: Arc::new(crate::manager::RateLimiter::new(0)),
             health: Default::default(),
             headers: vec![],
         });
@@ -767,6 +844,7 @@ mod tests {
             resumable: true,
             segments: Arc::new(Mutex::new(plan_segments(Some(size), true, 8))),
             limiter: Arc::new(crate::manager::RateLimiter::new(0)),
+            own_limiter: Arc::new(crate::manager::RateLimiter::new(0)),
             health: Default::default(),
             headers: vec![],
         });
@@ -795,6 +873,65 @@ mod tests {
         assert!(job.health.peak.load(Ordering::Acquire) > 2);
         assert!(std::fs::read(&path).unwrap() == *data);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connection_count_changes_mid_download() {
+        let size = 32 * 1024 * 1024;
+        let data: Arc<Vec<u8>> = Arc::new((0..size as u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect());
+        let addr = serve_full(data.clone(), Arc::new(AtomicUsize::new(usize::MAX)), false, true, None).await;
+        let dir = std::env::temp_dir().join(format!("haul-target-{}", util::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.part");
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        file.set_len(size).unwrap();
+        let job = Arc::new(Job {
+            client: Client::new(),
+            url: format!("http://{addr}/t"),
+            file: Arc::new(file),
+            token: CancellationToken::new(),
+            resumable: true,
+            segments: Arc::new(Mutex::new(plan_segments(Some(size), true, 6))),
+            limiter: Arc::new(crate::manager::RateLimiter::new(0)),
+            // Slow enough to still be running when the count goes back up.
+            own_limiter: Arc::new(crate::manager::RateLimiter::new(8 * 1024 * 1024)),
+            health: Default::default(),
+            headers: vec![],
+        });
+        let h = job.health.clone();
+        let watcher = tokio::spawn(async move {
+            let (mut low, mut high) = (usize::MAX, 0);
+            for i in 0..300 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let w = h.workers.load(Ordering::Acquire);
+                match i {
+                    20 => h.target.store(2, Ordering::Release),
+                    100 => {
+                        h.target.store(6, Ordering::Release);
+                        h.nudge.notify_one();
+                    }
+                    60..=99 if w > 0 => low = low.min(w),
+                    130.. => high = high.max(w),
+                    _ => {}
+                }
+            }
+            (low, high)
+        });
+        // A ramp interval far longer than the test: only the nudge can add connections back.
+        drive(&job, 6, 6, Duration::from_secs(600)).await.unwrap();
+        let (low, high) = watcher.await.unwrap();
+        println!("lowered to {low}, raised back to {high}");
+        assert!(low <= 2, "should drop to 2 connections, got {low}");
+        assert!(high > 2, "should add connections straight away when raised, got {high}");
+        assert!(std::fs::read(&path).unwrap() == *data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn realm_from_challenge() {
+        assert_eq!(realm_of(r#"Basic realm="Members area", charset="UTF-8""#).as_deref(), Some("Members area"));
+        assert_eq!(realm_of("Basic realm=files").as_deref(), Some("files"));
+        assert_eq!(realm_of("Basic"), None);
     }
 
     /// Measures what a download really costs on disk. Run with:
@@ -849,6 +986,7 @@ mod tests {
             resumable: true,
             segments: segments.clone(),
             limiter: Arc::new(crate::manager::RateLimiter::new(0)),
+            own_limiter: Arc::new(crate::manager::RateLimiter::new(0)),
             health: Default::default(),
             headers: vec![],
         });
@@ -908,6 +1046,7 @@ mod tests {
                 resumable: true,
                 segments: segments.clone(),
                 limiter: Arc::new(crate::manager::RateLimiter::new(0)),
+                own_limiter: Arc::new(crate::manager::RateLimiter::new(0)),
                 health: Default::default(),
                 headers: vec![],
             })

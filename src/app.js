@@ -143,7 +143,7 @@ function statusText(d) {
     case "queued": return d.scheduled ? `Waiting for ${scheduleStart}` : "Queued";
     case "paused": return "Paused";
     case "completed": return "Done";
-    case "failed": return d.link_expired ? "Link expired" : d.offline ? "Waiting for network" : "Failed";
+    case "failed": return d.needs_login ? "Needs sign-in" : d.link_expired ? "Link expired" : d.offline ? "Waiting for network" : "Failed";
     case "cancelled": return "Cancelled";
   }
   return d.status;
@@ -302,13 +302,15 @@ function actionsFor(d) {
   if (d.scheduled) a.push({ label: "Start now", run: () => call("start_now", { id }), primary: true });
   if (["downloading", "queued", "verifying"].includes(d.status)) a.push({ label: "Pause", key: "Space", run: () => call("pause", { id }) });
   if (d.status === "paused") a.push({ label: "Resume", key: "Space", run: () => call("resume", { id }), primary: true });
+  if (d.status === "failed" && d.needs_login) a.push({ label: "Sign in…", run: () => openLogin(d.error, d.url, (l) => call("sign_in", { id, ...l })), primary: true });
   if (d.status === "failed" && d.link_expired) a.push({ label: "Paste new link…", run: () => openRefresh(d), primary: true });
-  if (d.status === "failed") a.push({ label: "Retry", run: () => call("resume", { id }), primary: !d.link_expired });
+  if (d.status === "failed") a.push({ label: "Retry", run: () => call("resume", { id }), primary: !d.link_expired && !d.needs_login });
   if (d.status !== "completed" && !(d.status === "failed" && d.link_expired)) a.push({ label: "Change link…", run: () => openRefresh(d), menuOnly: d.status !== "failed" });
   if (d.status === "completed" && d.file_missing) a.push({ label: "Download again", run: () => call("redownload", { id }), primary: true });
   if (d.status === "completed" && !d.file_missing) a.push({ label: "Open", key: "↩", run: () => call("open_file", { id }), primary: true });
   if ((d.status === "completed" && !d.file_missing) || (d.status !== "completed" && d.started)) a.push({ label: "Show in Finder", key: "⌘R", run: () => call("reveal", { id }) });
   if (d.status === "queued" || d.status === "paused") a.push({ label: "Move to top", run: () => call("move_to_top", { id }) });
+  if (d.status !== "completed") a.push({ label: "Speed & connections…", run: () => openLimits(d), menuOnly: true });
   if (["downloading", "queued", "verifying", "paused"].includes(d.status) || (d.status === "failed" && d.started))
     a.push({ label: "Cancel", run: () => call("cancel", { id }) });
   a.push({ label: "Copy link", key: "⌘C", run: () => copyLink(d), menuOnly: true });
@@ -582,7 +584,7 @@ function renderSpace() {
   warn.innerHTML = fits ? "" : `Doesn't fit — you need <b>${bytes(size - free)}</b> more. Pick a folder on another drive, or free up space first.`;
   const start = $("#f-start");
   start.disabled = false;
-  start.textContent = fits ? (probed.duplicate ? "Download again" : "Start download") : "Choose another folder…";
+  start.textContent = fits ? (probed.page ? "Save page anyway" : probed.duplicate ? "Download again" : "Start download") : "Choose another folder…";
   start.dataset.mode = fits ? "start" : "pick";
 }
 
@@ -620,12 +622,74 @@ async function openAdd(url) {
     $("#f-dup-warn").innerHTML = p.duplicate ? dupText(p.duplicate) : "";
     renderSpace();
     if (p.size == null || p.free_space == null) { $("#f-start").disabled = false; $("#f-start").dataset.mode = "start"; }
-    $("#f-start").focus();
+    $("#f-page-warn").hidden = !p.page;
+    if (p.page) {
+      $("#f-start").textContent = "Save page anyway";
+      $("#f-start").classList.replace("primary", "ghost");
+      $("#f-page-open").onclick = () => { call("open_in_browser", { url }); dlg.close(); };
+      $("#f-page-open").focus();
+    } else {
+      $("#f-start").classList.replace("ghost", "primary");
+      $("#f-start").focus();
+    }
   } catch (e) {
     if (dlg.dataset.url !== url) return;
-    $("#probe-status").innerHTML = `<span class="warn" style="display:block">${esc(e)}</span>`;
+    const login = String(e).match(/^LOGIN: (.*)/);
+    $("#probe-status").innerHTML = `<span class="warn" style="display:block">${esc(login ? login[1] : e)}</span>`
+      + (login ? `<button type="button" class="primary" id="probe-login">Sign in…</button>` : "");
+    if (login) $("#probe-login").onclick = () => openLogin(login[1], url, async (l) => { await invoke("set_login", { url, ...l }); openAdd(url); });
   }
 }
+
+/** `submit` gets {user, password, remember} and throws to keep the dialog open. */
+function openLogin(why, url, submit) {
+  const dlg = $("#login-dialog");
+  $("#lg-body").textContent = `${host(url)}: ${why || "the site needs a username and password"}.`;
+  $("#lg-user").value = "";
+  $("#lg-pass").value = "";
+  $("#lg-err").hidden = true;
+  $("#lg-go").onclick = async (e) => {
+    e.preventDefault();
+    $("#lg-go").disabled = true;
+    try {
+      await submit({ user: $("#lg-user").value, password: $("#lg-pass").value, remember: $("#lg-remember").checked });
+      dlg.close();
+    } catch (err) {
+      $("#lg-err").hidden = false;
+      $("#lg-err").textContent = err;
+    } finally {
+      $("#lg-go").disabled = false;
+    }
+  };
+  dlg.showModal();
+  $("#lg-user").focus();
+}
+
+function openLimits(d) {
+  const dlg = $("#limits-dialog");
+  const fixed = d.started && !d.resumable;
+  $("#lm-body").textContent = d.file_name;
+  $("#lm-conn").value = d.connections;
+  $("#lm-conn").disabled = fixed;
+  $("#lm-limit-on").checked = d.speed_limit_kbps > 0;
+  $("#lm-limit").value = d.speed_limit_kbps > 0 ? +(d.speed_limit_kbps / 1024).toFixed(1) : 2;
+  $("#lm-limit").disabled = !d.speed_limit_kbps;
+  $("#lm-hint").textContent = fixed
+    ? "This server doesn't allow splitting the file, so it uses one connection."
+    : "Applies right away, and is kept when you pause and resume.";
+  $("#lm-go").onclick = async (e) => {
+    e.preventDefault();
+    const mbps = Math.max(0.1, Number($("#lm-limit").value) || 0);
+    await call("set_download_limits", {
+      id: d.id,
+      connections: Math.min(32, Math.max(1, Math.round(Number($("#lm-conn").value) || 1))),
+      speedLimitKbps: $("#lm-limit-on").checked ? Math.round(mbps * 1024) : 0,
+    });
+    dlg.close();
+  };
+  dlg.showModal();
+}
+$("#lm-limit-on").addEventListener("change", (e) => ($("#lm-limit").disabled = !e.target.checked));
 
 async function pickAddFolder() {
   const dir = await dialogApi.open({ directory: true, defaultPath: addDir || undefined });
@@ -762,6 +826,8 @@ async function openSettings() {
   $("#s-sched-stop").value = s.schedule_stop;
   $("#s-done").value = s.when_done;
   $("#s-menubar").checked = s.menu_bar;
+  $("#s-login").checked = s.open_at_login;
+  $("#s-ua").value = s.user_agent;
   $("#s-menubar-speed").checked = s.menu_bar_speed;
   $("#s-menubar-speed").disabled = !s.menu_bar;
   const dlg = $("#settings-dialog");
@@ -777,6 +843,7 @@ $("#s-popup").addEventListener("change", (e) => {
   $("#s-pos").classList.toggle("off", !e.target.checked);
 });
 $("#s-limit-on").addEventListener("change", (e) => ($("#s-limit").disabled = !e.target.checked));
+$("#s-ua-reset").addEventListener("click", () => ($("#s-ua").value = ""));
 $("#s-menubar").addEventListener("change", (e) => ($("#s-menubar-speed").disabled = !e.target.checked));
 $("#s-pick").addEventListener("click", async () => {
   const dir = await dialogApi.open({ directory: true, defaultPath: settingsDir || undefined });
@@ -807,6 +874,8 @@ $("#s-save").addEventListener("click", async (e) => {
       when_done: $("#s-done").value,
       menu_bar: $("#s-menubar").checked,
       menu_bar_speed: $("#s-menubar-speed").checked,
+      open_at_login: $("#s-login").checked,
+      user_agent: $("#s-ua").value.trim(),
     },
   });
   scheduleStart = $("#s-sched-start").value || "01:00";

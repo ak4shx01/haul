@@ -87,6 +87,10 @@
         </div>
         <div id="f-space-warn" class="warn" hidden></div>
         <div id="f-dup-warn" class="warn soft" hidden></div>
+        <div id="f-page-warn" class="warn soft" hidden>
+          This link opens a web page, not a file. Open it in your browser and click its download button, and Haul will take over from there.
+          <button type="button" id="f-page-open" class="primary">Open in browser</button>
+        </div>
         <div class="field">
           <label>Save to</label>
           <div class="pathrow">
@@ -129,6 +133,10 @@
       </div>
       <label class="check"><input id="s-sort" type="checkbox" /> Sort into folders by type (Video, Archives, Documents…)</label>
       <label class="check"><input id="s-clip" type="checkbox" /> Offer to download links I copy</label>
+      <label class="field">Identify as (User-Agent)
+        <div class="pathrow"><input id="s-ua" type="text" spellcheck="false" placeholder="Chrome on Mac (default)" /><button type="button" id="s-ua-reset" class="ghost">Reset</button></div>
+      </label>
+      <p class="muted hint">Used for links you add in Haul. Links sent from the browser keep the browser's own.</p>
       <div class="set-sec">While downloading</div>
       <label class="check"><input id="s-popup" type="checkbox" /> Show a small progress window for each download</label>
       <label class="check sub"><input id="s-popup-top" type="checkbox" /> Keep progress windows on top of other apps</label>
@@ -157,9 +165,10 @@
         </select>
       </label>
       <div class="set-sec">Menu bar</div>
+      <label class="check"><input id="s-login" type="checkbox" /> Open Haul at login</label>
       <label class="check"><input id="s-menubar" type="checkbox" /> Show Haul in the menu bar</label>
       <label class="check sub"><input id="s-menubar-speed" type="checkbox" /> Show download speed next to it</label>
-      <p class="muted hint">Closing the main window doesn't stop downloads. Click Haul in the Dock or the menu bar to bring it back, or quit with ⌘Q.</p>
+      <p class="muted hint">Closing the main window doesn't stop downloads. Click Haul in the menu bar to bring it back. With the menu bar icon off, Haul shows in the Dock instead.</p>
       <div class="actions">
         <button value="cancel" class="ghost">Cancel</button>
         <button id="s-save" class="primary">Save</button>
@@ -176,6 +185,39 @@
       <div class="actions">
         <button value="cancel" class="ghost">Cancel</button>
         <button id="rf-go" class="primary">Continue download</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="login-dialog">
+    <form method="dialog">
+      <h2>Sign in</h2>
+      <p class="muted" id="lg-body"></p>
+      <input id="lg-user" type="text" spellcheck="false" autocomplete="off" placeholder="Username" />
+      <input id="lg-pass" type="password" placeholder="Password" />
+      <label class="check"><input id="lg-remember" type="checkbox" checked /> Remember in Keychain</label>
+      <p id="lg-err" class="warn" hidden></p>
+      <div class="actions">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button id="lg-go" class="primary">Sign in</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="limits-dialog">
+    <form method="dialog">
+      <h2>Speed &amp; connections</h2>
+      <p class="muted" id="lm-body"></p>
+      <div class="grid3">
+        <label>Connections<input id="lm-conn" type="number" min="1" max="32" /></label>
+        <label>Speed limit
+          <div class="row"><input id="lm-limit-on" type="checkbox" /><input id="lm-limit" type="number" min="0.1" step="0.5" /><span class="unit">MB/s</span></div>
+        </label>
+      </div>
+      <p class="muted hint" id="lm-hint"></p>
+      <div class="actions">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button id="lm-go" class="primary">Apply</button>
       </div>
     </form>
   </dialog>

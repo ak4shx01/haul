@@ -85,6 +85,12 @@ pub struct Record {
     /// so downloads behind a login work.
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// Stopped at a username/password prompt.
+    #[serde(default)]
+    pub needs_login: bool,
+    /// This download's own cap in KB/s, 0 = none.
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
 }
 
 pub struct Download {
@@ -98,12 +104,15 @@ pub struct Download {
     /// two runs would both advance the same segments and skip bytes.
     active: std::sync::atomic::AtomicBool,
     pending: Mutex<Option<Pending>>,
+    limiter: Arc<RateLimiter>,
 }
 
 impl Download {
     fn new(rec: Record) -> Arc<Self> {
         let segs = rec.segments.iter().map(|[s, e, p]| Segment::new(*s, *e, *p)).collect();
+        let limiter = Arc::new(RateLimiter::new(rec.speed_limit_kbps * 1024));
         Arc::new(Self {
+            limiter,
             rec: Mutex::new(rec),
             segments: Arc::new(Mutex::new(segs)),
             cancel: Mutex::new(None),
@@ -246,7 +255,15 @@ pub struct Settings {
     pub when_done: String,
     pub menu_bar: bool,
     pub menu_bar_speed: bool,
+    /// Sent with links Haul fetches on its own; the browser's own is used for links it sends.
+    /// Empty means a current desktop Chrome.
+    pub user_agent: String,
+    pub open_at_login: bool,
 }
+
+/// Some hosts refuse or slow down clients that don't look like a browser.
+pub const BROWSER_UA: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -270,6 +287,8 @@ impl Default for Settings {
             when_done: "nothing".into(),
             menu_bar: true,
             menu_bar_speed: true,
+            user_agent: String::new(),
+            open_at_login: false,
         }
     }
 }
@@ -326,6 +345,7 @@ pub struct ProbeInfo {
     free_space: Option<u64>,
     fits: bool,
     duplicate: Option<Duplicate>,
+    page: bool,
 }
 
 /// An entry the new download would repeat.
@@ -367,9 +387,14 @@ pub struct Manager {
     finished_some: std::sync::atomic::AtomicBool,
     /// The "when done" action and when it fires; cleared if more work turns up or it's cancelled.
     when_done_at: Mutex<Option<(String, Instant)>>,
+    /// host -> Authorization header for this session, filled from the Keychain on first use.
+    logins: Mutex<std::collections::HashMap<String, String>>,
+    /// Hosts with a login in the Keychain. Kept so the Keychain is only asked about those.
+    saved_logins: Mutex<std::collections::BTreeSet<String>>,
 }
 
 const WHEN_DONE_SECS: u64 = 60;
+const KEYCHAIN_SERVICE: &str = "Haul";
 
 /// After this many tries on its own, an offline download waits for the user.
 const MAX_AUTO_RETRIES: u32 = 30;
@@ -408,6 +433,8 @@ impl Manager {
             finished_some: Default::default(),
             held: Default::default(),
             when_done_at: Mutex::new(None),
+            logins: Default::default(),
+            saved_logins: Mutex::new(read_json(&data_dir.join("logins.json")).unwrap_or_default()),
         })
     }
 
@@ -551,7 +578,10 @@ impl Manager {
 
     pub async fn probe(&self, url: &str, dir: Option<PathBuf>) -> Result<ProbeInfo, String> {
         let url = validate_url(url)?;
-        let p = engine::probe(&self.client, &url, &[]).await.map_err(|e| e.to_string())?;
+        let p = engine::probe(&self.client, &url, &self.request_headers(&url, &[])).await.map_err(|e| match e {
+            DlError::Login(m) => format!("LOGIN: {m}"),
+            e => e.to_string(),
+        })?;
         let s = self.settings();
         let dir = match dir {
             Some(d) => d,
@@ -572,6 +602,7 @@ impl Manager {
             free_space,
             fits,
             duplicate,
+            page: p.page,
         })
     }
 
@@ -625,6 +656,8 @@ impl Manager {
             segments: vec![],
             etag: None,
             headers,
+            needs_login: false,
+            speed_limit_kbps: 0,
         };
         let d = Download::new(rec);
         let snap = d.snapshot();
@@ -667,6 +700,7 @@ impl Manager {
                 r.error = None;
                 r.link_expired = false;
                 r.offline = false;
+                r.needs_login = false;
                 r.auto_retries = 0;
             }
             r.now = true;
@@ -885,7 +919,8 @@ impl Manager {
         let d = self.find(id)?;
         let url = validate_url(url)?;
         let headers = headers.unwrap_or_else(|| d.rec.lock().headers.clone());
-        let p = engine::probe(&self.client, &url, &headers).await.map_err(|e| e.to_string())?;
+        let sent = self.request_headers(&url, &headers);
+        let p = engine::probe(&self.client, &url, &sent).await.map_err(|e| e.to_string())?;
         let (started, size, etag, status) = {
             let r = d.rec.lock();
             (r.started, r.size, r.etag.clone(), r.status)
@@ -905,7 +940,7 @@ impl Manager {
             if !same_etag {
                 // Same size isn't proof (think: a rebuilt installer), so compare real bytes.
                 if let Some((offset, len)) = sample_range(&d.seg_snapshot()) {
-                    match engine::sample_matches(&self.client, &url, &headers, &d.part_path(), offset, len).await {
+                    match engine::sample_matches(&self.client, &url, &sent, &d.part_path(), offset, len).await {
                         Ok(true) => {}
                         Ok(false) => {
                             return Err("the new link has the same size but different content, so it's a different file".into())
@@ -1008,6 +1043,7 @@ impl Manager {
                     let (id, name, retrying) = {
                         let mut r = d.rec.lock();
                         r.link_expired = matches!(e, DlError::LinkExpired(_));
+                        r.needs_login = matches!(e, DlError::Login(_));
                         r.offline = matches!(e, DlError::Network(_)) && r.auto_retries < MAX_AUTO_RETRIES;
                         r.status = Status::Failed;
                         r.error = Some(e.to_string());
@@ -1173,6 +1209,7 @@ impl Manager {
         *d.file.lock() = Some(file.clone());
 
         let inner = token.child_token();
+        let url_for_headers = url.clone();
         let job = Arc::new(Job {
             client: self.client.clone(),
             url,
@@ -1181,8 +1218,9 @@ impl Manager {
             resumable,
             segments: d.segments.clone(),
             limiter: self.limiter.clone(),
+            own_limiter: d.limiter.clone(),
             health: d.health.clone(),
-            headers: d.rec.lock().headers.clone(),
+            headers: self.request_headers(&url_for_headers, &d.rec.lock().headers.clone()),
         });
         let host = host_of(&job.url);
         let target = d.rec.lock().connections.max(1) as usize;
@@ -1245,6 +1283,80 @@ impl Manager {
         r.error = None;
         r.offline = false;
         r.auto_retries = 0;
+        Ok(())
+    }
+
+    /// What actually goes on the wire: the stored headers plus a browser User-Agent and a saved
+    /// login, unless the browser already sent its own.
+    fn request_headers(&self, url: &str, headers: &[(String, String)]) -> Vec<(String, String)> {
+        let mut out = headers.to_vec();
+        let has = |out: &[(String, String)], k: &str| out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+        if !has(&out, "user-agent") {
+            let ua = self.settings.lock().user_agent.trim().to_string();
+            out.push(("User-Agent".into(), if ua.is_empty() { BROWSER_UA.into() } else { ua }));
+        }
+        if !has(&out, "authorization") {
+            if let Some(auth) = self.login_for(&host_of(url)) {
+                out.push(("Authorization".into(), auth));
+            }
+        }
+        out
+    }
+
+    fn login_for(&self, host: &str) -> Option<String> {
+        if let Some(a) = self.logins.lock().get(host) {
+            return Some(a.clone());
+        }
+        if !self.saved_logins.lock().contains(host) {
+            return None;
+        }
+        let auth = keyring::Entry::new(KEYCHAIN_SERVICE, host).ok()?.get_password().ok()?;
+        self.logins.lock().insert(host.to_string(), auth.clone());
+        Some(auth)
+    }
+
+    /// Used for every download from this host; `remember` also keeps it in the Keychain.
+    pub fn set_login(&self, url: &str, user: &str, password: &str, remember: bool) -> Result<(), String> {
+        use base64::Engine;
+        let host = host_of(url);
+        if host.is_empty() {
+            return Err("not a valid link".into());
+        }
+        let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}")));
+        self.logins.lock().insert(host.clone(), auth.clone());
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, &host).map_err(|e| e.to_string())?;
+        let mut saved = self.saved_logins.lock();
+        if remember {
+            entry.set_password(&auth).map_err(|e| format!("couldn't save to the Keychain: {e}"))?;
+            saved.insert(host);
+        } else if saved.remove(&host) {
+            let _ = entry.delete_credential();
+        }
+        write_json(&self.data_dir.join("logins.json"), &*saved);
+        Ok(())
+    }
+
+    pub fn sign_in(self: &Arc<Self>, id: &str, user: &str, password: &str, remember: bool) -> Result<(), String> {
+        let url = self.find(id)?.rec.lock().url.clone();
+        self.set_login(&url, user, password, remember)?;
+        self.resume(id)
+    }
+
+    /// Takes effect immediately on a running download.
+    pub fn set_download_limits(&self, id: &str, connections: u32, speed_limit_kbps: u64) -> Result<(), String> {
+        let d = self.find(id)?;
+        let connections = connections.clamp(1, 32);
+        {
+            let mut r = d.rec.lock();
+            if r.resumable || !r.started {
+                r.connections = connections;
+            }
+            r.speed_limit_kbps = speed_limit_kbps;
+        }
+        d.limiter.set(speed_limit_kbps * 1024);
+        d.health.target.store(d.rec.lock().connections as usize, Ordering::Release);
+        d.health.nudge.notify_one();
+        self.save();
         Ok(())
     }
 
@@ -1449,7 +1561,7 @@ impl Manager {
             let r = d.rec.lock();
             (r.url.clone(), r.headers.clone())
         };
-        let p = engine::probe(&self.client, &url, &headers).await?;
+        let p = engine::probe(&self.client, &url, &self.request_headers(&url, &headers)).await?;
         let (mut dir, auto_sort, custom_name, name, connections) = {
             let r = d.rec.lock();
             (r.dir.clone(), r.auto_sort, r.custom_name, r.file_name.clone(), r.connections)

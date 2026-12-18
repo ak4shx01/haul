@@ -11,6 +11,7 @@
     "windows": [
       {
         "title": "Haul",
+        "visible": false,
         "width": 1100,
         "height": 700,
         "minWidth": 820,
