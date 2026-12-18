@@ -93,6 +93,24 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 
 // The popup asks through here so all native messaging lives in one place.
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+  if (msg?.type === "add_many") {
+    addMany(msg.items || [], msg.referrer).then(reply);
+    return true;
+  }
   send(msg).then(reply, (e) => reply({ ok: false, error: friendly(e) }));
   return true;
 });
+
+async function addMany(items, referrer) {
+  let sent = 0, error = null;
+  for (const { url } of items) {
+    if (!isWeb(url)) continue;
+    try {
+      await handOff(url, { referrer });
+      sent++;
+    } catch (e) {
+      error = e.message;
+    }
+  }
+  return sent ? { ok: true, sent } : { ok: false, error: error || "Nothing to download" };
+}

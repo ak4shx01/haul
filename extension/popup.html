@@ -10,21 +10,35 @@
     <b>Haul</b>
     <span id="status" class="status">Checking…</span>
   </header>
-  <label class="row">
-    <span>Catch browser downloads</span>
-    <input id="catch" type="checkbox" />
-  </label>
-  <label class="row" id="min-row">
-    <span>Only files larger than</span>
-    <select id="min">
-      <option value="0">Any size</option>
-      <option value="1">1 MB</option>
-      <option value="10">10 MB</option>
-      <option value="100">100 MB</option>
-    </select>
-  </label>
-  <p class="hint">Right-click any link → <b>Download with Haul</b>.</p>
-  <button id="open">Open Haul</button>
+  <section id="home">
+    <label class="row">
+      <span>Catch browser downloads</span>
+      <input id="catch" type="checkbox" />
+    </label>
+    <label class="row" id="min-row">
+      <span>Only files larger than</span>
+      <select id="min">
+        <option value="0">Any size</option>
+        <option value="1">1 MB</option>
+        <option value="10">10 MB</option>
+        <option value="100">100 MB</option>
+      </select>
+    </label>
+    <p class="hint">Right-click any link → <b>Download with Haul</b>.</p>
+    <button id="scan" class="ghost">Find downloads on this page</button>
+    <button id="open">Open Haul</button>
+  </section>
+  <section id="results" hidden>
+    <div class="bar">
+      <button id="back" class="link">‹ Back</button>
+      <span id="count" class="muted"></span>
+    </div>
+    <div id="chips" class="chips"></div>
+    <label class="row all"><span>Select all</span><input id="all" type="checkbox" /></label>
+    <ul id="list"></ul>
+    <p id="note" class="hint" hidden></p>
+    <button id="send" disabled>Download</button>
+  </section>
   <script src="popup.js"></script>
 </body>
 </html>

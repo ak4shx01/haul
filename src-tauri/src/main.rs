@@ -42,6 +42,11 @@ fn add(
 }
 
 #[tauri::command]
+fn answer_duplicate(m: Mgr, token: String, download: bool) -> Result<(), String> {
+    m.answer_duplicate(&token, download)
+}
+
+#[tauri::command]
 fn pause(m: Mgr, id: String) -> Result<(), String> {
     m.pause(&id)
 }
@@ -263,7 +268,8 @@ fn main() {
             undo,
             disk_info,
             start_now,
-            cancel_when_done
+            cancel_when_done,
+            answer_duplicate
         ])
         .build(tauri::generate_context!())
         .expect("error while building Haul")

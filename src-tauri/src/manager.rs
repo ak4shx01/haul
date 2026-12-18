@@ -325,7 +325,26 @@ pub struct ProbeInfo {
     dir: PathBuf,
     free_space: Option<u64>,
     fits: bool,
-    duplicate: bool,
+    duplicate: Option<Duplicate>,
+}
+
+/// An entry the new download would repeat.
+#[derive(Serialize, Clone)]
+pub struct Duplicate {
+    id: String,
+    file_name: String,
+    dir: PathBuf,
+    size: Option<u64>,
+    status: Status,
+    finished_at: Option<u64>,
+    downloaded: u64,
+}
+
+/// A browser download held back until the user says whether to fetch it again.
+struct HeldAdd {
+    url: String,
+    name: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 pub struct Manager {
@@ -343,6 +362,7 @@ pub struct Manager {
     /// Connections each host put up with last time it throttled us, so the next download
     /// starts there instead of being refused first.
     host_limits: Mutex<std::collections::HashMap<String, usize>>,
+    held: Mutex<std::collections::HashMap<String, HeldAdd>>,
     /// Something finished since the queue was last idle, so running dry counts as "all done".
     finished_some: std::sync::atomic::AtomicBool,
     /// The "when done" action and when it fires; cleared if more work turns up or it's cancelled.
@@ -386,6 +406,7 @@ impl Manager {
             placed_at: Default::default(),
             host_limits: Mutex::new(read_json(&data_dir.join("hosts.json")).unwrap_or_default()),
             finished_some: Default::default(),
+            held: Default::default(),
             when_done_at: Mutex::new(None),
         })
     }
@@ -473,6 +494,61 @@ impl Manager {
         self.downloads.lock().iter().any(|d| d.rec.lock().url == url)
     }
 
+    /// Same link, or a finished file of the same name (and size, when known) that's still on
+    /// disk. Signed links differ on every click, so the name is what usually catches a repeat.
+    pub fn find_duplicate(&self, url: &str, name: Option<&str>, size: Option<u64>) -> Option<Duplicate> {
+        let key = name.map(|n| same_name_key(&util::sanitize_filename(n)));
+        let list = self.downloads.lock().clone();
+        list.iter().find_map(|d| {
+            if d.pending.lock().is_some() {
+                return None;
+            }
+            let r = d.rec.lock();
+            if matches!(r.status, Status::Cancelled | Status::Failed) {
+                return None;
+            }
+            // A finished file the user has since deleted is fair game to fetch again.
+            let done = r.status == Status::Completed;
+            if done && !r.dir.join(&r.file_name).exists() {
+                return None;
+            }
+            let same_url = r.url == url;
+            let same_file = done
+                && key.as_deref() == Some(same_name_key(&r.file_name).as_str())
+                && (size.is_none() || r.size.is_none() || size == r.size);
+            (same_url || same_file).then(|| Duplicate {
+                id: r.id.clone(),
+                file_name: r.file_name.clone(),
+                dir: r.dir.clone(),
+                size: r.size,
+                status: r.status,
+                finished_at: r.finished_at,
+                downloaded: 0,
+            })
+        }).map(|mut dup| {
+            if let Some(d) = list.iter().find(|d| d.id() == dup.id) {
+                dup.downloaded = d.downloaded();
+            }
+            dup
+        })
+    }
+
+    /// Holds a browser download that repeats an existing one and asks the user about it.
+    pub fn ask_duplicate(&self, url: String, name: Option<String>, headers: Vec<(String, String)>, dup: Duplicate) {
+        let token = format!("{:x}{:x}", util::now_ms(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        let shown = name.clone().unwrap_or_else(|| dup.file_name.clone());
+        self.held.lock().insert(token.clone(), HeldAdd { url, name, headers });
+        let _ = self.app.emit_to("main", "duplicate", serde_json::json!({ "token": token, "name": shown, "existing": dup }));
+    }
+
+    pub fn answer_duplicate(self: &Arc<Self>, token: &str, download: bool) -> Result<(), String> {
+        let Some(h) = self.held.lock().remove(token) else { return Ok(()) };
+        if download {
+            self.add(&h.url, None, h.name, None, None, true, h.headers)?;
+        }
+        Ok(())
+    }
+
     pub async fn probe(&self, url: &str, dir: Option<PathBuf>) -> Result<ProbeInfo, String> {
         let url = validate_url(url)?;
         let p = engine::probe(&self.client, &url, &[]).await.map_err(|e| e.to_string())?;
@@ -487,6 +563,7 @@ impl Manager {
             (Some(size), Some(free)) => size <= free,
             _ => true,
         };
+        let duplicate = self.find_duplicate(&url, Some(&p.file_name), p.size);
         Ok(ProbeInfo {
             file_name: p.file_name,
             size: p.size,
@@ -494,7 +571,7 @@ impl Manager {
             dir,
             free_space,
             fits,
-            duplicate: self.is_duplicate(&url),
+            duplicate,
         })
     }
 
@@ -1632,6 +1709,13 @@ mod tests {
         // 3 MB at 1 MB/s, minus the quarter-second burst allowance.
         let secs = t.elapsed().as_secs_f64();
         assert!((2.5..3.5).contains(&secs), "took {secs:.2}s");
+    }
+
+    #[test]
+    fn repeat_names_match() {
+        assert_eq!(same_name_key("Movie (1).mkv"), same_name_key("movie.mkv"));
+        assert_ne!(same_name_key("Movie (a).mkv"), same_name_key("movie.mkv"));
+        assert_ne!(same_name_key("movie.mp4"), same_name_key("movie.mkv"));
     }
 
     #[test]

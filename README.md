@@ -56,6 +56,11 @@ Run it yourself: `cargo test --manifest-path src-tauri/Cargo.toml --release peak
 downloads to Haul along with the browser's cookies, referrer and user-agent, so downloads
 behind a login work. If Haul can't take one, the browser keeps downloading it.
 
+**Find downloads on this page** (in the toolbar popup) lists the files a page links to and the
+video or audio it plays, so you can pick several and send them to Haul at once. It only looks at
+a page when you click it; nothing is added to pages. Streamed video (HLS/DASH) isn't a single
+file, so it's mentioned but not offered.
+
 1. Open Haul once; it registers itself with every installed Chromium browser.
 2. In the browser open `chrome://extensions`, turn on **Developer mode**, click
    **Load unpacked** and pick the `extension/` folder.

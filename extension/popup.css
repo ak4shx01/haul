@@ -13,3 +13,21 @@ select { font: inherit; padding: 2px 4px; }
 .hint { color: #888; font-size: 12px; margin: 8px 0 12px; }
 button { width: 100%; font: inherit; font-weight: 600; padding: 7px; border: 0; border-radius: 7px; background: var(--accent); color: #1b1408; }
 button:disabled { opacity: .5; }
+button + button { margin-top: 8px; }
+button.ghost { background: #8882; color: inherit; }
+button.link { width: auto; background: none; color: inherit; padding: 0; font-weight: 500; }
+body:has(#results:not([hidden])) { width: 400px; }
+.bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.muted { color: #888; font-size: 12px; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 4px; }
+.chips button { width: auto; padding: 3px 9px; border-radius: 99px; font-size: 12px; font-weight: 500; background: #8882; color: inherit; }
+.chips button.on { background: var(--accent); color: #1b1408; }
+.row.all { padding: 6px 0 4px; border-bottom: 1px solid #8883; font-size: 12px; }
+#list { list-style: none; margin: 0 0 10px; padding: 0; max-height: 300px; overflow-y: auto; }
+#list li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #8882; }
+#list li div { min-width: 0; flex: 1; }
+#list li b, #list li small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#list li b { font-weight: 500; }
+#list li small { color: #888; font-size: 11px; }
+#list .tag { font-size: 10.5px; color: #888; border: 1px solid #8884; border-radius: 4px; padding: 0 5px; }
+.empty { color: #888; padding: 14px 0; text-align: center; }

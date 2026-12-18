@@ -86,7 +86,7 @@
           <div class="lbl sub"><span id="f-space-l"></span><span id="f-space-r"></span></div>
         </div>
         <div id="f-space-warn" class="warn" hidden></div>
-        <div id="f-dup-warn" class="warn soft" hidden>This link is already in your list. Adding it again saves a second copy.</div>
+        <div id="f-dup-warn" class="warn soft" hidden></div>
         <div class="field">
           <label>Save to</label>
           <div class="pathrow">
@@ -176,6 +176,19 @@
       <div class="actions">
         <button value="cancel" class="ghost">Cancel</button>
         <button id="rf-go" class="primary">Continue download</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dup-dialog">
+    <form method="dialog">
+      <h2 id="dup-title">Already downloaded</h2>
+      <p class="muted" id="dup-body"></p>
+      <div class="actions">
+        <button type="button" id="dup-show" class="ghost">Show in Finder</button>
+        <span class="spacer"></span>
+        <button value="cancel" class="ghost">Cancel</button>
+        <button id="dup-go" value="go" class="primary">Download again</button>
       </div>
     </form>
   </dialog>

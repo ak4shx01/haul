@@ -509,6 +509,50 @@ async function refreshDisk() {
 let probed = null;
 let addDir = null;
 
+function ago(ms) {
+  const s = (Date.now() - ms) / 1000;
+  if (s < 90) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} minutes ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} hours ago`;
+  if (s < 172800) return "yesterday";
+  return new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short", year: s > 300 * 86400 ? "numeric" : undefined });
+}
+
+/** One line on the entry a new download would repeat. */
+function dupText(dup) {
+  if (dup.status === "completed") {
+    const size = dup.size != null ? ` (${bytes(dup.size)})` : "";
+    return `You downloaded <b>${esc(dup.file_name)}</b>${size} ${dup.finished_at ? ago(dup.finished_at) : ""} to ${esc(prettyPath(dup.dir))}.`;
+  }
+  const where = dup.status === "downloading" && dup.size ? `downloading, ${Math.floor((dup.downloaded / dup.size) * 100)}% done` : dup.status;
+  return `<b>${esc(dup.file_name)}</b> is already in your list (${esc(where)}).`;
+}
+
+/* Browser downloads that repeat something are held in the backend until answered here. */
+const dupQueue = [];
+function nextDup() {
+  const dlg = $("#dup-dialog");
+  if (dlg.open || !dupQueue.length) return;
+  const { token, existing } = dupQueue[0];
+  const done = existing.status === "completed";
+  $("#dup-title").textContent = done ? "Already downloaded" : "Already in your list";
+  $("#dup-body").innerHTML = dupText(existing) + " Download it again as a second copy?";
+  $("#dup-show").textContent = done ? "Show in Finder" : "Show it";
+  $("#dup-show").onclick = () => {
+    if (done) call("reveal", { id: existing.id });
+    else { filter = "all"; selected = new Set([existing.id]); anchor = existing.id; render(); }
+    dlg.close("cancel");
+  };
+  dlg.onclose = () => {
+    dupQueue.shift();
+    call("answer_duplicate", { token, download: dlg.returnValue === "go" });
+    nextDup();
+  };
+  dlg.returnValue = "";
+  dlg.showModal();
+  $("#dup-go").focus();
+}
+
 function renderSpace() {
   const size = probed.size, free = probed.free_space;
   const box = $("#f-space");
@@ -538,7 +582,7 @@ function renderSpace() {
   warn.innerHTML = fits ? "" : `Doesn't fit — you need <b>${bytes(size - free)}</b> more. Pick a folder on another drive, or free up space first.`;
   const start = $("#f-start");
   start.disabled = false;
-  start.textContent = fits ? "Start download" : "Choose another folder…";
+  start.textContent = fits ? (probed.duplicate ? "Download again" : "Start download") : "Choose another folder…";
   start.dataset.mode = fits ? "start" : "pick";
 }
 
@@ -573,6 +617,7 @@ async function openAdd(url) {
     $("#f-dir-text").textContent = prettyPath(p.dir);
     $("#f-conn").disabled = !p.resumable;
     $("#f-dup-warn").hidden = !p.duplicate;
+    $("#f-dup-warn").innerHTML = p.duplicate ? dupText(p.duplicate) : "";
     renderSpace();
     if (p.size == null || p.free_space == null) { $("#f-start").disabled = false; $("#f-start").dataset.mode = "start"; }
     $("#f-start").focus();
@@ -608,7 +653,7 @@ $("#f-start").addEventListener("click", async (e) => {
       fileName: name && name !== probed.file_name ? name : null,
       connections: probed.resumable ? Number($("#f-conn").value) : 1,
       checksum: $("#f-sum").value.trim() || null,
-      force: probed.duplicate,
+      force: !!probed.duplicate,
     });
     $("#add-dialog").close();
     $("#url").value = "";
@@ -810,6 +855,8 @@ listen("clipboard-url", (ev) => {
 /* ---------- boot ---------- */
 
 // "Open Haul" in a progress window jumps to that download here.
+listen("duplicate", (ev) => { dupQueue.push(ev.payload); nextDup(); });
+
 listen("open-settings", () => { if (!$("#settings-dialog").open) openSettings(); });
 
 let doneToast = null;

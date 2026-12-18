@@ -102,6 +102,12 @@ fn handle(m: &Arc<Manager>, req: Request, show: &dyn Fn()) -> Value {
             if tauri::async_runtime::block_on(m.adopt_link(&url, name.as_deref(), &headers)) {
                 return json!({ "ok": true, "resumed": true });
             }
+            let guess = name.clone().or_else(|| url::Url::parse(&url).ok().and_then(|u| crate::util::filename_from_url(&u)));
+            if let Some(dup) = m.find_duplicate(&url, guess.as_deref(), None) {
+                show();
+                m.ask_duplicate(url, name, headers, dup);
+                return json!({ "ok": true, "asked": true });
+            }
             // Clicking download in the browser is an explicit request, so a repeat URL is fine.
             match m.add(&url, None, name, None, None, true, headers) {
                 Ok(_) => json!({ "ok": true }),
