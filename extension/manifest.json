@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Haul",
+  "description": "Send downloads to Haul — the in-place parallel download manager.",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAn2tk3VvggPI+r9GhcNva2SjYJuhYYD/tWjPmww0KsS7YcmFP+1m2vKjTqSY7WNDEOqjzMozWKZ4qKw1OSw4dHIV6q3Ehkw09Z37zxotJYF8JSQRr+cn4abn1Rk7CctxwCC6F4l4lfNYYOaPYKlkjOehwZdcvyNWAUX7e6RI8qnv5GurL0M2TkU1L8zl+QVjeyzxaIXynLRjpaM6vY6euUAYPFIcX8WbRM9bIw2XoBV+vaD9L9LboQlXw2XFoZ6soJS7HrHF/PN020OrTzLie86OZDrbD8jfJRZqRRKzZ8eU8SNks2ETfTVUIh5OTL9pVyDFJfwUxSS46aJrpSIsiwQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["downloads", "contextMenus", "cookies", "nativeMessaging", "storage", "notifications"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Haul" },
+  "icons": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
+}

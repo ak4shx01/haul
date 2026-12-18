@@ -74,6 +74,10 @@ pub struct Record {
     /// Strong ETag from the first probe; a replacement link with the same one is the same file.
     #[serde(default)]
     pub etag: Option<String>,
+    /// Cookie/Referer/User-Agent handed over by the browser extension, sent with every request
+    /// so downloads behind a login work.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
 }
 
 pub struct Download {
@@ -158,6 +162,8 @@ impl Download {
             None => (None, None),
         };
         let mut rec = rec;
+        // Cookies stay in the backend; the UI has no use for them.
+        rec.headers.clear();
         // UNKNOWN_END would lose precision as a JS number, so report the bytes seen so far instead.
         rec.segments = segs.into_iter().map(|[s, e, p]| [s, if e == UNKNOWN_END { p } else { e }, p]).collect();
         Snapshot {
@@ -211,6 +217,8 @@ pub struct Settings {
     pub show_progress_window: bool,
     /// Closing that window pauses its download (otherwise it just hides it).
     pub progress_window_close_pauses: bool,
+    /// Float above other apps. Off: a normal window that goes behind when you switch apps.
+    pub progress_window_on_top: bool,
     /// macOS notification when a download finishes or fails.
     pub notify_on_finish: bool,
     /// top-right, top-left, bottom-right, bottom-left, center, or remember.
@@ -231,6 +239,7 @@ impl Default for Settings {
             theme: "system".into(),
             show_progress_window: true,
             progress_window_close_pauses: false,
+            progress_window_on_top: false,
             notify_on_finish: true,
             progress_window_position: "top-right".into(),
             progress_window_last: None,
@@ -386,6 +395,11 @@ impl Manager {
 
     pub fn set_settings(self: &Arc<Self>, s: Settings) {
         self.limiter.set(s.speed_limit_kbps * 1024);
+        for (label, w) in self.app.webview_windows() {
+            if label.starts_with("dl-") {
+                let _ = w.set_always_on_top(s.progress_window_on_top);
+            }
+        }
         *self.settings.lock() = s;
         self.save_settings();
         self.schedule();
@@ -406,7 +420,7 @@ impl Manager {
 
     pub async fn probe(&self, url: &str, dir: Option<PathBuf>) -> Result<ProbeInfo, String> {
         let url = validate_url(url)?;
-        let p = engine::probe(&self.client, &url).await.map_err(|e| e.to_string())?;
+        let p = engine::probe(&self.client, &url, &[]).await.map_err(|e| e.to_string())?;
         let s = self.settings();
         let dir = match dir {
             Some(d) => d,
@@ -437,6 +451,7 @@ impl Manager {
         connections: Option<u32>,
         checksum: Option<String>,
         force: bool,
+        headers: Vec<(String, String)>,
     ) -> Result<Snapshot, String> {
         let url = validate_url(url)?;
         if !force && self.is_duplicate(&url) {
@@ -474,6 +489,7 @@ impl Manager {
             started: false,
             segments: vec![],
             etag: None,
+            headers,
         };
         let d = Download::new(rec);
         let snap = d.snapshot();
@@ -709,7 +725,8 @@ impl Manager {
     pub async fn refresh_url(self: &Arc<Self>, id: &str, url: &str) -> Result<(), String> {
         let d = self.find(id)?;
         let url = validate_url(url)?;
-        let p = engine::probe(&self.client, &url).await.map_err(|e| e.to_string())?;
+        let headers = d.rec.lock().headers.clone();
+        let p = engine::probe(&self.client, &url, &headers).await.map_err(|e| e.to_string())?;
         let (started, size, etag, status) = {
             let r = d.rec.lock();
             (r.started, r.size, r.etag.clone(), r.status)
@@ -729,7 +746,7 @@ impl Manager {
             if !same_etag {
                 // Same size isn't proof (think: a rebuilt installer), so compare real bytes.
                 if let Some((offset, len)) = sample_range(&d.seg_snapshot()) {
-                    match engine::sample_matches(&self.client, &url, &d.part_path(), offset, len).await {
+                    match engine::sample_matches(&self.client, &url, &headers, &d.part_path(), offset, len).await {
                         Ok(true) => {}
                         Ok(false) => {
                             return Err("the new link has the same size but different content, so it's a different file".into())
@@ -862,6 +879,7 @@ impl Manager {
         }
         let stack = self.app.webview_windows().keys().filter(|l| l.starts_with("dl-")).count();
         let pos = self.progress_window_position(stack);
+        let on_top = self.settings.lock().progress_window_on_top;
         self.placed_at.lock().insert(label.clone(), Instant::now());
         let app = self.app.clone();
         // Built off the calling thread: creating a window from inside a sync command can deadlock.
@@ -871,7 +889,7 @@ impl Manager {
                 .inner_size(420.0, 176.0)
                 .resizable(false)
                 .maximizable(false)
-                .always_on_top(true)
+                .always_on_top(on_top)
                 .focused(false)
                 // Without this the first click only activates the (unfocused) window.
                 .accept_first_mouse(true);
@@ -993,6 +1011,7 @@ impl Manager {
             segments: d.segments.clone(),
             limiter: self.limiter.clone(),
             health: d.health.clone(),
+            headers: d.rec.lock().headers.clone(),
         });
         let mut failure: Option<DlError> = None;
         // Normally one pass. A throttled worker can retire just as the last one exits,
@@ -1071,8 +1090,11 @@ impl Manager {
 
     /// First run: probe, pick the folder and name, check free space and preallocate the whole file.
     async fn prepare(&self, d: &Arc<Download>) -> Result<(), DlError> {
-        let url = d.rec.lock().url.clone();
-        let p = engine::probe(&self.client, &url).await?;
+        let (url, headers) = {
+            let r = d.rec.lock();
+            (r.url.clone(), r.headers.clone())
+        };
+        let p = engine::probe(&self.client, &url, &headers).await?;
         let (mut dir, auto_sort, custom_name, name, connections) = {
             let r = d.rec.lock();
             (r.dir.clone(), r.auto_sort, r.custom_name, r.file_name.clone(), r.connections)
@@ -1211,6 +1233,12 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) {
     let tmp = path.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec_pretty(value) {
         if std::fs::write(&tmp, bytes).is_ok() {
+            // The download list can hold browser cookies, so keep it private to this user.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
             let _ = std::fs::rename(&tmp, path);
         }
     }

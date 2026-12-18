@@ -41,6 +41,19 @@ Run it yourself: `cargo test --manifest-path src-tauri/Cargo.toml --release peak
   concurrency limit, speed limit, sort into folders by type, clipboard link detection,
   13 themes.
 
+## Browser extension
+
+`extension/` holds a Chromium extension (Chrome, Brave, Arc, Edge, Vivaldi) that hands
+downloads to Haul along with the browser's cookies, referrer and user-agent, so downloads
+behind a login work. If Haul can't take one, the browser keeps downloading it.
+
+1. Open Haul once; it registers itself with every installed Chromium browser.
+2. In the browser open `chrome://extensions`, turn on **Developer mode**, click
+   **Load unpacked** and pick the `extension/` folder.
+
+It talks to Haul through native messaging (the browser starts Haul's binary, which relays to
+the running app over a user-only Unix socket), so no web page can reach it.
+
 ## Develop
 
 Requires Rust and Node.

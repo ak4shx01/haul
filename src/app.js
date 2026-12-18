@@ -697,6 +697,8 @@ async function openSettings() {
   $("#s-popup").checked = s.show_progress_window;
   $("#s-popup-pause").checked = s.progress_window_close_pauses;
   $("#s-popup-pause").disabled = !s.show_progress_window;
+  $("#s-popup-top").checked = s.progress_window_on_top;
+  $("#s-popup-top").disabled = !s.show_progress_window;
   $("#s-notify").checked = s.notify_on_finish;
   const dlg = $("#settings-dialog");
   dlg.onclose = () => { if (dlg.returnValue !== "saved") { themeChoice = savedTheme; applyTheme(themeChoice); } };
@@ -707,6 +709,7 @@ async function openSettings() {
 $("#open-settings").addEventListener("click", openSettings);
 $("#s-popup").addEventListener("change", (e) => {
   $("#s-popup-pause").disabled = !e.target.checked;
+  $("#s-popup-top").disabled = !e.target.checked;
   $("#s-pos").classList.toggle("off", !e.target.checked);
 });
 $("#s-limit-on").addEventListener("change", (e) => ($("#s-limit").disabled = !e.target.checked));
@@ -731,6 +734,7 @@ $("#s-save").addEventListener("click", async (e) => {
       theme: themeChoice,
       show_progress_window: $("#s-popup").checked,
       progress_window_close_pauses: $("#s-popup-pause").checked,
+      progress_window_on_top: $("#s-popup-top").checked,
       notify_on_finish: $("#s-notify").checked,
     },
   });

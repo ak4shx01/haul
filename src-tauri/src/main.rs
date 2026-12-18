@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bridge;
 mod engine;
 mod manager;
 mod util;
@@ -36,7 +37,7 @@ fn add(
     checksum: Option<String>,
     force: Option<bool>,
 ) -> Result<Snapshot, String> {
-    m.add(&url, dir, file_name, connections, checksum, force.unwrap_or(false))
+    m.add(&url, dir, file_name, connections, checksum, force.unwrap_or(false), vec![])
 }
 
 #[tauri::command]
@@ -202,6 +203,10 @@ fn watch_clipboard(app: tauri::AppHandle, m: Arc<Manager>) {
 }
 
 fn main() {
+    // Launched by a browser as the extension's native host: relay and exit, no UI.
+    if bridge::is_native_host_launch() {
+        bridge::run_native_host();
+    }
     tauri::Builder::default()
         // Must be registered first. A second launch (e.g. /Applications and a dev build) would run
         // a second downloader over the same state, so it just brings this one forward instead.
@@ -214,6 +219,9 @@ fn main() {
             let m = Manager::new(app.handle().clone(), data_dir);
             m.start();
             watch_clipboard(app.handle().clone(), m.clone());
+            bridge::install_native_hosts();
+            let handle = app.handle().clone();
+            bridge::serve(m.clone(), move || show_main_window(&handle));
             if let Some(w) = app.get_webview_window("main") {
                 ensure_on_screen(&w);
             }

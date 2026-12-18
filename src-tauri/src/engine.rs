@@ -83,9 +83,30 @@ pub struct Probe {
 
 /// Asks for byte 0 only: a 206 with Content-Range proves the server supports ranges
 /// and tells us the total size without downloading the body.
-pub async fn probe(client: &Client, url: &str) -> Result<Probe, DlError> {
-    let resp = client
-        .get(url)
+/// Headers a download may carry from the browser that started it. Anything else (Range, Host…)
+/// is Haul's to set, so it's dropped rather than trusted.
+pub fn header_allowed(name: &str) -> bool {
+    const ALLOWED: [&str; 5] = ["cookie", "referer", "user-agent", "authorization", "accept-language"];
+    ALLOWED.contains(&name.to_ascii_lowercase().as_str())
+}
+
+pub fn with_headers(mut req: reqwest::RequestBuilder, headers: &[(String, String)]) -> reqwest::RequestBuilder {
+    for (k, v) in headers {
+        if !header_allowed(k) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(v),
+        ) {
+            req = req.header(name, value);
+        }
+    }
+    req
+}
+
+pub async fn probe(client: &Client, url: &str, headers: &[(String, String)]) -> Result<Probe, DlError> {
+    let resp = with_headers(client.get(url), headers)
         .header(RANGE, "bytes=0-0")
         .send()
         .await
@@ -148,9 +169,15 @@ fn is_html(resp: &reqwest::Response) -> bool {
 
 /// Downloads `len` bytes at `offset` from `url` and compares them with what's already on disk,
 /// to prove a replacement link serves the same file before resuming into it.
-pub async fn sample_matches(client: &Client, url: &str, path: &std::path::Path, offset: u64, len: u64) -> Result<bool, String> {
-    let resp = client
-        .get(url)
+pub async fn sample_matches(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    path: &std::path::Path,
+    offset: u64,
+    len: u64,
+) -> Result<bool, String> {
+    let resp = with_headers(client.get(url), headers)
         .header(RANGE, format!("bytes={offset}-{}", offset + len - 1))
         .send()
         .await
@@ -187,6 +214,7 @@ pub struct Job {
     /// Bytes/sec cap for this job's workers combined, 0 = unlimited.
     pub limiter: Arc<crate::manager::RateLimiter>,
     pub health: Arc<Health>,
+    pub headers: Vec<(String, String)>,
 }
 
 impl Job {
@@ -325,7 +353,7 @@ enum Attempt {
 }
 
 async fn fetch_once(job: &Job, seg: &Segment, pos: u64, end: u64) -> Result<(), Attempt> {
-    let mut req = job.client.get(&job.url);
+    let mut req = with_headers(job.client.get(&job.url), &job.headers);
     if job.resumable {
         let range = if end == UNKNOWN_END { format!("bytes={pos}-") } else { format!("bytes={pos}-{}", end - 1) };
         req = req.header(RANGE, range);
@@ -532,7 +560,7 @@ mod tests {
         let url = format!("http://{addr}/some/path");
         let client = Client::new();
 
-        let p = probe(&client, &url).await.unwrap();
+        let p = probe(&client, &url, &[]).await.unwrap();
         assert_eq!(p.size, Some(size));
         assert!(p.resumable);
         assert_eq!(p.file_name, "file.bin");
@@ -554,6 +582,7 @@ mod tests {
             segments: segments.clone(),
             limiter: Arc::new(crate::manager::RateLimiter::new(0)),
             health: Default::default(),
+            headers: vec![],
         });
         let mut set = tokio::task::JoinSet::new();
         assert_eq!(start_workers(&job, &mut set), 4);
@@ -591,6 +620,7 @@ mod tests {
             segments: segments.clone(),
             limiter: Arc::new(crate::manager::RateLimiter::new(0)),
             health: Default::default(),
+            headers: vec![],
         });
         // Mirror the manager: re-run until every range is done.
         let started = std::time::Instant::now();
@@ -659,6 +689,7 @@ mod tests {
             segments: segments.clone(),
             limiter: Arc::new(crate::manager::RateLimiter::new(0)),
             health: Default::default(),
+            headers: vec![],
         });
         let t = std::time::Instant::now();
         while segments.lock().iter().any(|s| s.pos() < s.end()) {
@@ -717,6 +748,7 @@ mod tests {
                 segments: segments.clone(),
                 limiter: Arc::new(crate::manager::RateLimiter::new(0)),
                 health: Default::default(),
+                headers: vec![],
             })
         };
         let run = |job: Arc<Job>| async move {
@@ -766,8 +798,8 @@ mod tests {
         std::fs::write(&path, &*data).unwrap();
         let client = Client::new();
         let (off, len) = (2 * 1024 * 1024, 64 * 1024);
-        assert!(sample_matches(&client, &format!("http://{same}/x"), &path, off, len).await.unwrap());
-        assert!(!sample_matches(&client, &format!("http://{lookalike}/x"), &path, off, len).await.unwrap());
+        assert!(sample_matches(&client, &format!("http://{same}/x"), &[], &path, off, len).await.unwrap());
+        assert!(!sample_matches(&client, &format!("http://{lookalike}/x"), &[], &path, off, len).await.unwrap());
         let _ = std::fs::remove_file(&path);
     }
 }
