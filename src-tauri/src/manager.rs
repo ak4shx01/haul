@@ -9,7 +9,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager as _, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{self, DlError, Job, Segment, UNKNOWN_END};
@@ -64,6 +63,11 @@ pub struct Record {
     pub error: Option<String>,
     #[serde(default)]
     pub link_expired: bool,
+    /// Failed because the connection dropped; retried by itself once the host is reachable.
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub auto_retries: u32,
     pub added_at: u64,
     pub finished_at: Option<u64>,
     /// The `.part` file exists and `segments` describe what's in it.
@@ -178,6 +182,7 @@ impl Download {
             file_missing,
             pending,
             undo_secs_left,
+            link_expires_at: util::link_expiry_ms(&self.rec.lock().url),
         }
     }
 }
@@ -198,6 +203,8 @@ pub struct Snapshot {
     file_missing: bool,
     /// "cancel" or "remove" while the action can still be undone.
     pending: Option<&'static str>,
+    /// When a signed link stops working, if its URL says so.
+    link_expires_at: Option<u64>,
     undo_secs_left: Option<u64>,
 }
 
@@ -313,7 +320,14 @@ pub struct Manager {
     dismissed: Mutex<std::collections::HashSet<String>>,
     /// When each progress window was placed, so its own initial move isn't taken as the user's.
     placed_at: Mutex<std::collections::HashMap<String, Instant>>,
+    /// Connections each host put up with last time it throttled us, so the next download
+    /// starts there instead of being refused first.
+    host_limits: Mutex<std::collections::HashMap<String, usize>>,
 }
+
+/// After this many tries on its own, an offline download waits for the user.
+const MAX_AUTO_RETRIES: u32 = 30;
+const RAMP_EVERY: Duration = Duration::from_secs(30);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -337,13 +351,14 @@ impl Manager {
         Arc::new(Self {
             app,
             client,
-            data_dir,
+            data_dir: data_dir.clone(),
             limiter: Arc::new(RateLimiter::new(settings.speed_limit_kbps * 1024)),
             settings: Mutex::new(settings),
             downloads: Mutex::new(records.into_iter().map(Download::new).collect()),
             save_lock: Mutex::new(()),
             dismissed: Default::default(),
             placed_at: Default::default(),
+            host_limits: Mutex::new(read_json(&data_dir.join("hosts.json")).unwrap_or_default()),
         })
     }
 
@@ -361,6 +376,10 @@ impl Manager {
                 let active = me.downloads.lock().iter().any(|d| d.status() == Status::Downloading);
                 if active && n % 4 == 0 {
                     me.save();
+                }
+                if n % 30 == 0 {
+                    let me = me.clone();
+                    tauri::async_runtime::spawn(async move { me.retry_offline().await });
                 }
             }
         });
@@ -484,6 +503,8 @@ impl Manager {
             status: Status::Queued,
             error: None,
             link_expired: false,
+            offline: false,
+            auto_retries: 0,
             added_at: util::now_ms(),
             finished_at: None,
             started: false,
@@ -527,6 +548,8 @@ impl Manager {
                 r.status = Status::Queued;
                 r.error = None;
                 r.link_expired = false;
+                r.offline = false;
+                r.auto_retries = 0;
             }
         }
         self.save();
@@ -722,10 +745,11 @@ impl Manager {
 
     /// Swaps in another link for the same file (a re-signed CDN URL, a mirror) and keeps the
     /// bytes already on disk. Works on running downloads too: they pause, switch and continue.
-    pub async fn refresh_url(self: &Arc<Self>, id: &str, url: &str) -> Result<(), String> {
+    /// `headers`: fresh browser cookies to use from now on, when the browser sent the link.
+    pub async fn refresh_url(self: &Arc<Self>, id: &str, url: &str, headers: Option<Vec<(String, String)>>) -> Result<(), String> {
         let d = self.find(id)?;
         let url = validate_url(url)?;
-        let headers = d.rec.lock().headers.clone();
+        let headers = headers.unwrap_or_else(|| d.rec.lock().headers.clone());
         let p = engine::probe(&self.client, &url, &headers).await.map_err(|e| e.to_string())?;
         let (started, size, etag, status) = {
             let r = d.rec.lock();
@@ -773,10 +797,12 @@ impl Manager {
         {
             let mut r = d.rec.lock();
             r.url = url;
+            r.headers = headers;
             if p.etag.is_some() {
                 r.etag = p.etag;
             }
             r.link_expired = false;
+            r.offline = false;
             r.error = None;
             if was_running || matches!(r.status, Status::Failed | Status::Paused) {
                 r.status = Status::Queued;
@@ -839,15 +865,20 @@ impl Manager {
                 }
                 Err(DlError::Cancelled) => {}
                 Err(e) => {
-                    let (id, name) = {
+                    let (id, name, retrying) = {
                         let mut r = d.rec.lock();
                         r.link_expired = matches!(e, DlError::LinkExpired(_));
+                        r.offline = matches!(e, DlError::Network(_)) && r.auto_retries < MAX_AUTO_RETRIES;
                         r.status = Status::Failed;
                         r.error = Some(e.to_string());
-                        (r.id.clone(), r.file_name.clone())
+                        // Don't announce every failed reconnect, only the first drop.
+                        (r.id.clone(), r.file_name.clone(), r.auto_retries > 0)
                     };
                     self.finish_progress_window(&id);
-                    if notify {
+                    let offline = d.rec.lock().offline;
+                    if notify && offline && !retrying {
+                        self.notify("Connection lost", &format!("{name} — Haul will continue when the connection is back"));
+                    } else if notify && !offline {
                         let reason = e.to_string();
                         self.notify("Download failed", &format!("{name} — {}", reason.split(" — ").next().unwrap_or(&reason)));
                     }
@@ -1013,34 +1044,21 @@ impl Manager {
             health: d.health.clone(),
             headers: d.rec.lock().headers.clone(),
         });
-        let mut failure: Option<DlError> = None;
-        // Normally one pass. A throttled worker can retire just as the last one exits,
-        // stranding a range; another pass picks it up.
-        loop {
-            let mut set = JoinSet::new();
-            if engine::start_workers(&job, &mut set) == 0 {
-                break;
-            }
-            while let Some(res) = set.join_next().await {
-                let res = res.unwrap_or_else(|e| Err(DlError::Fatal(format!("worker crashed: {e}"))));
-                if let Err(e) = res {
-                    if failure.is_none() && !matches!(e, DlError::Cancelled) {
-                        failure = Some(e);
-                        inner.cancel();
-                    }
-                }
-            }
-            if failure.is_some() || inner.is_cancelled() {
-                break;
-            }
+        let host = host_of(&job.url);
+        let target = d.rec.lock().connections.max(1) as usize;
+        let initial = self.host_limits.lock().get(&host).map_or(target, |&n| n.clamp(1, target));
+        d.health.peak.store(0, Ordering::Release);
+        d.health.throttled_at.store(0, Ordering::Release);
+        let result = engine::drive(&job, initial, target, RAMP_EVERY).await;
+        let throttled = d.health.throttled_at.load(Ordering::Acquire) != 0;
+        if initial < target || throttled {
+            self.remember_host_limit(&host, d.health.peak.load(Ordering::Acquire), target, throttled);
         }
         if token.is_cancelled() {
             self.save();
             return Err(DlError::Cancelled);
         }
-        if let Some(e) = failure {
-            return Err(e);
-        }
+        result?;
 
         file.sync_all().map_err(|e| DlError::Fatal(format!("flush failed: {e}")))?;
         let total = d.downloaded();
@@ -1085,7 +1103,115 @@ impl Manager {
         r.status = Status::Completed;
         r.finished_at = Some(util::now_ms());
         r.error = None;
+        r.offline = false;
+        r.auto_retries = 0;
         Ok(())
+    }
+
+    /// Only a throttled run can lower a host's limit: an unthrottled one may simply have had
+    /// little left to fetch, which says nothing about what the server allows.
+    fn remember_host_limit(&self, host: &str, allowed: usize, target: usize, throttled: bool) {
+        if host.is_empty() || allowed == 0 {
+            return;
+        }
+        let mut limits = self.host_limits.lock();
+        let known = limits.get(host).copied();
+        if !throttled && known.is_some_and(|n| allowed <= n) {
+            return;
+        }
+        // One run that lost a race to a slow-closing connection shouldn't halve a known limit.
+        let allowed = known.map_or(allowed, |n| allowed.max(n.saturating_sub(1)).max(1));
+        let changed = if allowed >= target {
+            limits.remove(host).is_some()
+        } else {
+            limits.insert(host.to_string(), allowed) != Some(allowed)
+        };
+        if changed {
+            write_json(&self.data_dir.join("hosts.json"), &*limits);
+        }
+    }
+
+    /// Requeues downloads that failed for lack of a connection once their host answers again.
+    async fn retry_offline(self: &Arc<Self>) {
+        static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.retry_offline_now().await;
+        BUSY.store(false, Ordering::Release);
+    }
+
+    async fn retry_offline_now(self: &Arc<Self>) {
+        let waiting: Vec<_> = self
+            .downloads
+            .lock()
+            .iter()
+            .filter(|d| {
+                let waiting = {
+                    let r = d.rec.lock();
+                    r.status == Status::Failed && r.offline
+                };
+                waiting && d.pending.lock().is_none()
+            })
+            .cloned()
+            .collect();
+        for d in waiting {
+            let url = d.rec.lock().url.clone();
+            if !reachable(&url).await {
+                continue;
+            }
+            {
+                let mut r = d.rec.lock();
+                if !(r.status == Status::Failed && r.offline) {
+                    continue;
+                }
+                r.status = Status::Queued;
+                r.offline = false;
+                r.error = None;
+                r.auto_retries += 1;
+            }
+            self.save();
+            self.schedule();
+        }
+    }
+
+    /// The browser handed over a link for a file Haul already has part of, typically because the
+    /// old link expired (or is about to) and the user clicked download again. Continue that one
+    /// instead of starting a copy. `refresh_url` checks it really is the same file.
+    pub async fn adopt_link(self: &Arc<Self>, url: &str, name: Option<&str>, headers: &[(String, String)]) -> bool {
+        let name = name
+            .map(str::to_string)
+            .or_else(|| url::Url::parse(url).ok().and_then(|u| util::filename_from_url(&u)))
+            .map(|n| same_name_key(&util::sanitize_filename(&n)));
+        let Some(name) = name else { return false };
+        let candidates: Vec<String> = self
+            .downloads
+            .lock()
+            .iter()
+            .filter(|d| {
+                let matches = {
+                    let r = d.rec.lock();
+                    r.started && r.status != Status::Completed && r.status != Status::Cancelled && same_name_key(&r.file_name) == name
+                };
+                matches && d.pending.lock().is_none()
+            })
+            .map(|d| d.id())
+            .collect();
+        for id in candidates {
+            let attempt = self.refresh_url(&id, url, Some(headers.to_vec()));
+            if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(10), attempt).await {
+                if let Ok(d) = self.find(&id) {
+                    let (name, size) = {
+                        let r = d.rec.lock();
+                        (r.file_name.clone(), r.size)
+                    };
+                    let pct = size.filter(|&s| s > 0).map(|s| d.downloaded() * 100 / s).unwrap_or(0);
+                    self.notify("Continuing download", &format!("{name} — picking up at {pct}% with the new link"));
+                }
+                return true;
+            }
+        }
+        false
     }
 
     /// First run: probe, pick the folder and name, check free space and preallocate the whole file.
@@ -1183,6 +1309,30 @@ impl Manager {
     fn save_settings(&self) {
         write_json(&self.data_dir.join("settings.json"), &*self.settings.lock());
     }
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default()
+}
+
+/// "Movie (1).mkv" and "movie.mkv" are the same download as far as adopting a link goes.
+fn same_name_key(name: &str) -> String {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let stem = match stem.rsplit_once(" (") {
+        Some((base, n)) if n.ends_with(')') && n[..n.len() - 1].chars().all(|c| c.is_ascii_digit()) => base,
+        _ => stem,
+    };
+    format!("{stem}.{ext}").to_lowercase()
+}
+
+/// A TCP handshake with the download's host: cheap, and doesn't spend a signed link's uses.
+async fn reachable(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else { return false };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((host, port))).await,
+        Ok(Ok(_))
+    )
 }
 
 fn validate_url(url: &str) -> Result<String, String> {

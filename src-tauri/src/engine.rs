@@ -53,6 +53,8 @@ pub enum DlError {
     Cancelled,
     /// Server refused the URL (401/403/404/410): usually a signed link that expired.
     LinkExpired(String),
+    /// The connection kept dropping: worth retrying on its own once the network is back.
+    Network(String),
     Fatal(String),
 }
 
@@ -60,7 +62,7 @@ impl std::fmt::Display for DlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DlError::Cancelled => write!(f, "cancelled"),
-            DlError::LinkExpired(m) | DlError::Fatal(m) => write!(f, "{m}"),
+            DlError::LinkExpired(m) | DlError::Network(m) | DlError::Fatal(m) => write!(f, "{m}"),
         }
     }
 }
@@ -72,6 +74,12 @@ pub struct Health {
     pub workers: AtomicUsize,
     pub retrying: AtomicUsize,
     pub last_error: Mutex<Option<String>>,
+    /// Unix ms of the last 429/503, 0 if none.
+    pub throttled_at: AtomicU64,
+    /// Responses being received right now, and the most at once: what the server actually
+    /// allowed, as opposed to how many workers asked.
+    pub streaming: AtomicUsize,
+    pub peak: AtomicUsize,
 }
 
 pub struct Probe {
@@ -110,7 +118,7 @@ pub async fn probe(client: &Client, url: &str, headers: &[(String, String)]) -> 
         .header(RANGE, "bytes=0-0")
         .send()
         .await
-        .map_err(|e| DlError::Fatal(format!("could not connect: {}", root_cause(&e))))?;
+        .map_err(|e| DlError::Network(format!("could not connect: {}", root_cause(&e))))?;
     let status = resp.status();
     if is_refused(status) {
         return Err(DlError::LinkExpired(format!("server refused the link ({status})")));
@@ -248,24 +256,89 @@ impl Job {
     }
 }
 
-/// Starts one worker per unfinished segment. Only call when none of the job's workers are
-/// running: ownership left over from a cancelled run is simply overwritten.
-pub fn start_workers(job: &Arc<Job>, set: &mut tokio::task::JoinSet<Result<(), DlError>>) -> usize {
+type Workers = tokio::task::JoinSet<Result<(), DlError>>;
+
+/// Starts a worker per unfinished segment, up to `max`; the rest are left unowned for workers
+/// to pick up as they free up. Only call when none of the job's workers are running:
+/// ownership left over from a cancelled run is simply overwritten.
+pub fn start_workers(job: &Arc<Job>, set: &mut Workers, max: usize) -> usize {
     let pending: Vec<_> = job.segments.lock().iter().filter(|s| s.pos() < s.end()).cloned().collect();
-    for s in &pending {
-        s.owned.store(true, Ordering::Release);
+    let n = pending.len().min(max.max(1));
+    for (i, s) in pending.iter().enumerate() {
+        s.owned.store(i < n, Ordering::Release);
     }
-    job.health.workers.store(pending.len(), Ordering::Release);
-    let n = pending.len();
-    for seg in pending {
+    job.health.workers.store(n, Ordering::Release);
+    for seg in pending.into_iter().take(n) {
         set.spawn(worker(job.clone(), seg));
-    }    n
+    }
+    n
+}
+
+/// Runs the job to the end with `initial` connections, then every `ramp_every` tries one more,
+/// up to `target`, as long as the server hasn't throttled for twice that long.
+pub async fn drive(job: &Arc<Job>, initial: usize, target: usize, ramp_every: Duration) -> Result<(), DlError> {
+    let mut failure: Option<DlError> = None;
+    // Normally one pass. A throttled worker can retire just as the last one exits,
+    // stranding a range; another pass picks it up.
+    loop {
+        let mut set = Workers::new();
+        let throttled = job.health.throttled_at.load(Ordering::Acquire) != 0;
+        let n = if throttled { job.health.peak.load(Ordering::Acquire).max(1) } else { initial };
+        if start_workers(job, &mut set, n) == 0 {
+            break;
+        }
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + ramp_every, ramp_every);
+        loop {
+            tokio::select! {
+                res = set.join_next() => {
+                    let Some(res) = res else { break };
+                    let res = res.unwrap_or_else(|e| Err(DlError::Fatal(format!("worker crashed: {e}"))));
+                    if let Err(e) = res {
+                        if failure.is_none() && !matches!(e, DlError::Cancelled) {
+                            failure = Some(e);
+                            job.token.cancel();
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if !job.token.is_cancelled() {
+                        ramp_up(job, &mut set, target, ramp_every * 2);
+                    }
+                }
+            }
+        }
+        if failure.is_some() || job.token.is_cancelled() {
+            break;
+        }
+    }
+    match failure {
+        Some(e) => Err(e),
+        None if job.token.is_cancelled() => Err(DlError::Cancelled),
+        None => Ok(()),
+    }
+}
+
+fn ramp_up(job: &Arc<Job>, set: &mut Workers, target: usize, quiet: Duration) {
+    let h = &job.health;
+    let last = h.throttled_at.load(Ordering::Acquire);
+    if last != 0 && util::now_ms().saturating_sub(last) < quiet.as_millis() as u64 {
+        return;
+    }
+    let live = h.workers.load(Ordering::Acquire);
+    if live >= target || h.retrying.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    if let Some(seg) = job.steal() {
+        h.workers.fetch_add(1, Ordering::AcqRel);
+        set.spawn(worker(job.clone(), seg));
+    }
 }
 
 async fn worker(job: Arc<Job>, mut seg: Arc<Segment>) -> Result<(), DlError> {
+    let mut proven = false;
     loop {
-        match fetch_segment(&job, &seg).await? {
-            Fetched::Done => {}
+        match fetch_segment(&job, &seg, proven).await? {
+            Fetched::Done => proven = true,
             Fetched::Yielded => {
                 seg.owned.store(false, Ordering::Release);
                 return Ok(());
@@ -299,8 +372,12 @@ fn try_retire(job: &Job) -> bool {
     false
 }
 
-async fn fetch_segment(job: &Job, seg: &Segment) -> Result<Fetched, DlError> {
+/// `proven`: this worker already had a connection the server accepted. A 429 straight after
+/// is usually the server still counting that old connection, so it waits once instead of quitting.
+async fn fetch_segment(job: &Job, seg: &Segment, proven: bool) -> Result<Fetched, DlError> {
     let mut attempt = 0u32;
+    let mut grace = proven;
+    let mut net;
     loop {
         if job.token.is_cancelled() {
             return Err(DlError::Cancelled);
@@ -314,12 +391,20 @@ async fn fetch_segment(job: &Job, seg: &Segment) -> Result<Fetched, DlError> {
         let mut wait = None;
         let err = match fetch_once(job, seg, pos, end).await {
             Ok(()) => return Ok(Fetched::Done),
-            Err(Attempt::Retry(msg)) => msg,
+            Err(Attempt::Retry(msg, is_net)) => {
+                net = is_net;
+                msg
+            }
             Err(Attempt::Throttled(msg, retry_after)) => {
-                if try_retire(job) {
+                net = false;
+                job.health.throttled_at.store(util::now_ms(), Ordering::Release);
+                if std::mem::take(&mut grace) {
+                    wait = Some(retry_after.unwrap_or(Duration::from_secs(1)));
+                } else if try_retire(job) {
                     return Ok(Fetched::Yielded);
+                } else {
+                    wait = retry_after;
                 }
-                wait = retry_after;
                 msg
             }
             Err(Attempt::Stop(e)) => return Err(e),
@@ -329,7 +414,11 @@ async fn fetch_segment(job: &Job, seg: &Segment) -> Result<Fetched, DlError> {
         }
         attempt += 1;
         if attempt > MAX_RETRIES {
-            return Err(DlError::Fatal(format!("gave up after {MAX_RETRIES} retries: {err}")));
+            return Err(if net {
+                DlError::Network(format!("connection lost: {err}"))
+            } else {
+                DlError::Fatal(format!("gave up after {MAX_RETRIES} retries: {err}"))
+            });
         }
         let backoff = wait.unwrap_or_else(|| Duration::from_millis((500u64 << attempt.min(6)).min(30_000)));
         *job.health.last_error.lock() = Some(err);
@@ -346,7 +435,8 @@ async fn fetch_segment(job: &Job, seg: &Segment) -> Result<Fetched, DlError> {
 }
 
 enum Attempt {
-    Retry(String),
+    /// A passing failure; the flag says it was the connection itself rather than the server.
+    Retry(String, bool),
     /// 429/503, with the server's Retry-After if it sent one.
     Throttled(String, Option<Duration>),
     Stop(DlError),
@@ -359,7 +449,7 @@ async fn fetch_once(job: &Job, seg: &Segment, pos: u64, end: u64) -> Result<(), 
         req = req.header(RANGE, range);
     }
     let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| Attempt::Retry(root_cause(&e)))?,
+        r = req.send() => r.map_err(|e| Attempt::Retry(root_cause(&e), true))?,
         _ = job.token.cancelled() => return Err(Attempt::Stop(DlError::Cancelled)),
     };
     let status = resp.status();
@@ -378,7 +468,7 @@ async fn fetch_once(job: &Job, seg: &Segment, pos: u64, end: u64) -> Result<(), 
         return Err(Attempt::Throttled(format!("server is throttling ({status})"), retry_after));
     }
     if !status.is_success() {
-        return Err(Attempt::Retry(format!("server returned {status}")));
+        return Err(Attempt::Retry(format!("server returned {status}"), false));
     }
     if job.resumable && status != StatusCode::PARTIAL_CONTENT {
         if is_html(&resp) {
@@ -389,6 +479,15 @@ async fn fetch_once(job: &Job, seg: &Segment, pos: u64, end: u64) -> Result<(), 
         return Err(Attempt::Stop(DlError::Fatal("server stopped honouring byte ranges".into())));
     }
 
+    struct Streaming<'a>(&'a AtomicUsize);
+    impl Drop for Streaming<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let now = job.health.streaming.fetch_add(1, Ordering::AcqRel) + 1;
+    job.health.peak.fetch_max(now, Ordering::AcqRel);
+    let _streaming = Streaming(&job.health.streaming);
     let mut stream = resp.bytes_stream();
     loop {
         let next = tokio::select! {
@@ -411,14 +510,14 @@ async fn fetch_once(job: &Job, seg: &Segment, pos: u64, end: u64) -> Result<(), 
                     return Ok(());
                 }
             }
-            Some(Err(e)) => return Err(Attempt::Retry(root_cause(&e))),
+            Some(Err(e)) => return Err(Attempt::Retry(root_cause(&e), true)),
             None => {
                 let pos = seg.pos();
                 if end == UNKNOWN_END {
                     seg.end.store(pos, Ordering::Release);
                     return Ok(());
                 }
-                return if pos >= seg.end() { Ok(()) } else { Err(Attempt::Retry("connection closed early".into())) };
+                return if pos >= seg.end() { Ok(()) } else { Err(Attempt::Retry("connection closed early".into(), true)) };
             }
         }
     }
@@ -477,6 +576,18 @@ mod tests {
 
     /// `expired`: once set, requests for `?t=old` get 403, like a signed CDN link timing out.
     async fn serve_with(data: Arc<Vec<u8>>, max_conns: Option<usize>, expired: Option<Arc<std::sync::atomic::AtomicBool>>) -> std::net::SocketAddr {
+        let limit = Arc::new(AtomicUsize::new(max_conns.unwrap_or(usize::MAX)));
+        serve_full(data, limit, max_conns.is_none(), false, expired).await
+    }
+
+    /// `limit` can change while serving; `slow` paces the whole body, not just the back half.
+    async fn serve_full(
+        data: Arc<Vec<u8>>,
+        limit: Arc<AtomicUsize>,
+        flaky: bool,
+        slow: bool,
+        expired: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let conns = Arc::new(AtomicUsize::new(0));
@@ -488,6 +599,7 @@ mod tests {
                 let n = conns.fetch_add(1, Ordering::SeqCst);
                 let live = live.clone();
                 let expired = expired.clone();
+                let limit = limit.clone();
                 tokio::spawn(async move {
                     struct Live(Arc<AtomicUsize>);
                     impl Drop for Live {
@@ -519,7 +631,7 @@ mod tests {
                         (a, b.min(len - 1))
                     });
                     let (a, b) = range.unwrap_or((0, len - 1));
-                    if max_conns.is_some_and(|m| now_live > m) && b > a {
+                    if now_live > limit.load(Ordering::SeqCst) && b > a {
                         let _ = sock
                             .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
@@ -534,7 +646,7 @@ mod tests {
                     };
                     sock.write_all(head.as_bytes()).await.unwrap();
                     let body = &data[a as usize..=b as usize];
-                    let flaky = max_conns.is_none() && n % 3 == 2 && body.len() > 1 << 20;
+                    let flaky = flaky && n % 3 == 2 && body.len() > 1 << 20;
                     for (i, chunk) in body.chunks(64 * 1024).enumerate() {
                         if flaky && i == 8 {
                             return;
@@ -542,7 +654,7 @@ mod tests {
                         if sock.write_all(chunk).await.is_err() {
                             return;
                         }
-                        if a + (i as u64) * 65536 >= len / 2 {
+                        if slow || a + (i as u64) * 65536 >= len / 2 {
                             tokio::time::sleep(Duration::from_millis(4)).await;
                         }
                     }
@@ -585,7 +697,7 @@ mod tests {
             headers: vec![],
         });
         let mut set = tokio::task::JoinSet::new();
-        assert_eq!(start_workers(&job, &mut set), 4);
+        assert_eq!(start_workers(&job, &mut set, usize::MAX), 4);
         while let Some(r) = set.join_next().await {
             r.unwrap().unwrap();
         }
@@ -626,12 +738,61 @@ mod tests {
         let started = std::time::Instant::now();
         while segments.lock().iter().any(|s| s.pos() < s.end()) {
             let mut set = tokio::task::JoinSet::new();
-            start_workers(&job, &mut set);
+            start_workers(&job, &mut set, usize::MAX);
             while let Some(r) = set.join_next().await {
                 r.unwrap().unwrap();
             }
             assert!(started.elapsed() < Duration::from_secs(60), "took too long");
         }
+        assert!(std::fs::read(&path).unwrap() == *data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connections_come_back_after_throttling_stops() {
+        let size = 32 * 1024 * 1024;
+        let data: Arc<Vec<u8>> = Arc::new((0..size as u32).map(|i| (i.wrapping_mul(7919) >> 5) as u8).collect());
+        let limit = Arc::new(AtomicUsize::new(2));
+        let addr = serve_full(data.clone(), limit.clone(), false, true, None).await;
+        let dir = std::env::temp_dir().join(format!("haul-ramp-{}", util::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.part");
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        file.set_len(size).unwrap();
+        let job = Arc::new(Job {
+            client: Client::new(),
+            url: format!("http://{addr}/r"),
+            file: Arc::new(file),
+            token: CancellationToken::new(),
+            resumable: true,
+            segments: Arc::new(Mutex::new(plan_segments(Some(size), true, 8))),
+            limiter: Arc::new(crate::manager::RateLimiter::new(0)),
+            health: Default::default(),
+            headers: vec![],
+        });
+        let (h, lim) = (job.health.clone(), limit.clone());
+        let watcher = tokio::spawn(async move {
+            let (mut low, mut high_after) = (usize::MAX, 0);
+            for i in 0..400 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let w = h.workers.load(Ordering::Acquire);
+                if i == 30 {
+                    lim.store(usize::MAX, Ordering::SeqCst);
+                }
+                if i < 30 && w > 0 {
+                    low = low.min(w);
+                } else if i >= 30 {
+                    high_after = high_after.max(w);
+                }
+            }
+            (low, high_after)
+        });
+        drive(&job, 8, 8, Duration::from_millis(100)).await.unwrap();
+        let (low, high_after) = watcher.await.unwrap();
+        println!("throttled down to {low}, ramped back up to {high_after}");
+        assert!(low <= 2, "should shed to the server's limit, got {low}");
+        assert!(high_after > 2, "should add connections back once throttling stops");
+        assert!(job.health.peak.load(Ordering::Acquire) > 2);
         assert!(std::fs::read(&path).unwrap() == *data);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -694,7 +855,7 @@ mod tests {
         let t = std::time::Instant::now();
         while segments.lock().iter().any(|s| s.pos() < s.end()) {
             let mut set = tokio::task::JoinSet::new();
-            start_workers(&job, &mut set);
+            start_workers(&job, &mut set, usize::MAX);
             while let Some(r) = set.join_next().await {
                 r.unwrap().unwrap();
             }
@@ -753,7 +914,7 @@ mod tests {
         };
         let run = |job: Arc<Job>| async move {
             let mut set = tokio::task::JoinSet::new();
-            start_workers(&job, &mut set);
+            start_workers(&job, &mut set, usize::MAX);
             let mut err = None;
             while let Some(r) = set.join_next().await {
                 if let Err(e) = r.unwrap() {

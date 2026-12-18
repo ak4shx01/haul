@@ -143,10 +143,17 @@ function statusText(d) {
     case "queued": return "Queued";
     case "paused": return "Paused";
     case "completed": return "Done";
-    case "failed": return d.link_expired ? "Link expired" : "Failed";
+    case "failed": return d.link_expired ? "Link expired" : d.offline ? "Waiting for network" : "Failed";
     case "cancelled": return "Cancelled";
   }
   return d.status;
+}
+
+/** Seconds until a signed link expires, if that's sooner than the download will finish. */
+function expiresFirst(d) {
+  if (d.status !== "downloading" || !d.link_expires_at || d.eta == null) return null;
+  const left = Math.max(0, Math.round((d.link_expires_at - Date.now()) / 1000));
+  return left < d.eta ? left : null;
 }
 
 function barHTML(d) {
@@ -337,9 +344,12 @@ function renderFooter() {
   } else if (list.length === 1) {
     const d = list[0];
     const parts = [`<b>${esc(d.file_name)}</b>`];
-    if (d.status === "failed") parts.push(`<span class="err" title="${esc(d.error)}">${esc((d.error || "failed").split(" — ")[0])}</span>`);
+    if (d.status === "failed" && d.offline) parts.push(`<span class="err" title="${esc(d.error)}">No connection · resumes by itself when it's back</span>`);
+    else if (d.status === "failed") parts.push(`<span class="err" title="${esc(d.error)}">${esc((d.error || "failed").split(" — ")[0])}</span>`);
     else if (d.size) parts.push(`${bytes(d.status === "completed" ? d.size : d.downloaded)} of ${bytes(d.size)}`);
     if (d.status === "downloading" && d.retrying > 0 && d.last_error) parts.push(`<span class="err">${esc(d.last_error)}</span>`);
+    const exp = expiresFirst(d);
+    if (exp != null) parts.push(`<span class="err">Link expires in ${duration(exp)}, before this finishes · click the download again in your browser to renew it</span>`);
     parts.push(esc(host(d.url)));
     if (d.status === "completed" && d.checksum) parts.push("checksum ✓");
     info.innerHTML = parts.join(sep);

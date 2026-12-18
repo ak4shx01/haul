@@ -13,6 +13,45 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// When a signed link stops working, read from its query string: S3/R2 and GCS v4
+/// (`X-Amz-Date` + `X-Amz-Expires`), Azure SAS (`se`), and the plain `Expires=<unix>` of
+/// CloudFront and GCS v2.
+pub fn link_expiry_ms(url: &str) -> Option<u64> {
+    let u = url::Url::parse(url).ok()?;
+    let q: std::collections::HashMap<String, String> = u.query_pairs().map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned())).collect();
+    for (date, ttl) in [("x-amz-date", "x-amz-expires"), ("x-goog-date", "x-goog-expires")] {
+        if let (Some(d), Some(t)) = (q.get(date), q.get(ttl)) {
+            return Some((parse_compact_utc(d)? + t.parse::<u64>().ok()?) * 1000);
+        }
+    }
+    if let Some(se) = q.get("se") {
+        return parse_compact_utc(&se.replace(['-', ':'], "")).map(|t| t * 1000);
+    }
+    let secs: u64 = q.get("expires")?.parse().ok()?;
+    // Ten digits is a Unix time; anything else is some other scheme's idea of "expires".
+    (1_000_000_000..10_000_000_000).contains(&secs).then_some(secs * 1000)
+}
+
+/// `20261218T101500Z` to Unix seconds.
+fn parse_compact_utc(s: &str) -> Option<u64> {
+    let s = s.trim_end_matches('Z');
+    let (date, time) = s.split_once('T')?;
+    if date.len() != 8 || time.len() < 6 {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>, src: &str| src.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4, date)?, n(4..6, date)?, n(6..8, date)?);
+    let (hh, mm, ss) = (n(0..2, time)?, n(2..4, time)?, n(4..6, time)?);
+    // Days from civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
 #[cfg(unix)]
 pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
@@ -185,6 +224,16 @@ pub fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_link_expiry() {
+        let s3 = "https://b.r2.cloudflarestorage.com/f.mkv?X-Amz-Algorithm=AWS4&X-Amz-Date=20261218T101500Z&X-Amz-Expires=3600&X-Amz-Signature=x";
+        assert_eq!(link_expiry_ms(s3), Some((1_797_588_900 + 3600) * 1000));
+        assert_eq!(link_expiry_ms("https://x.blob.core.windows.net/c/f?se=2026-12-18T10:15:00Z&sig=y"), Some(1_797_588_900_000));
+        assert_eq!(link_expiry_ms("https://d.cloudfront.net/f?Expires=1797588900&Signature=z"), Some(1_797_588_900_000));
+        assert_eq!(link_expiry_ms("https://example.com/f.zip?expires=soon"), None);
+        assert_eq!(link_expiry_ms("https://example.com/f.zip"), None);
+    }
 
     #[test]
     fn disposition_parsing() {

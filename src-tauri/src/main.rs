@@ -72,7 +72,7 @@ fn clear_completed(m: Mgr) {
 
 #[tauri::command]
 async fn refresh_url(m: Mgr<'_>, id: String, url: String) -> Result<(), String> {
-    m.refresh_url(&id, &url).await
+    m.refresh_url(&id, &url, None).await
 }
 
 fn show_main_window(app: &tauri::AppHandle) {

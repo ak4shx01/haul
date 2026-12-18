@@ -65,6 +65,10 @@ function render(d) {
   else if (!d.started) stats = "Connecting…";
   else if (d.retrying > 0 && d.retrying >= d.active_connections) stats = `<span class="err">Reconnecting…</span> ${d.last_error ? "· " + d.last_error : ""}`;
   else stats = [`${bytes(d.speed)}/s`, d.eta != null ? `${duration(d.eta)} left` : "", d.resumable ? `${d.active_connections} conn.` : ""].filter(Boolean).join(" · ");
+  if (d.status === "downloading" && d.link_expires_at && d.eta != null) {
+    const left = Math.max(0, Math.round((d.link_expires_at - Date.now()) / 1000));
+    if (left < d.eta) stats += ` · <span class="err">link expires in ${duration(left)}</span>`;
+  }
   $("#stats").innerHTML = stats;
   $("#toggle").hidden = cancelling;
   $("#toggle").textContent = d.status === "paused" ? "Resume" : "Pause";

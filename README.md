@@ -32,11 +32,16 @@ Run it yourself: `cargo test --manifest-path src-tauri/Cargo.toml --release peak
 - **Crash-safe resume**: progress is saved every 2 s (positions snapshotted, file fsynced, then
   state written), so a crash or force-quit continues where it left off.
 - **Server-friendly**: on 429/503 extra connections step aside and the last one honours `Retry-After`.
-- **Expired links**: a refused or expired link keeps the bytes on disk; paste a fresh URL (or a
-  mirror) and Haul checks it's the same file (size + ETag, or re-fetching a sample of downloaded
-  bytes) before continuing.
-- **Progress windows**: a small always-on-top window per download; downloads keep running with the
-  main window closed.
+  Once the server has been quiet for a minute, Haul adds connections back one at a time, and it
+  remembers each site's limit so the next download starts there instead of being refused first.
+- **Survives network drops**: a download that loses its connection waits and resumes by itself
+  when the host is reachable again.
+- **Expired links**: a refused or expired link keeps the bytes on disk. Click the download again
+  in the browser, or paste a fresh URL or a mirror, and Haul checks it's the same file (size +
+  ETag, or re-fetching a sample of downloaded bytes) before continuing. Signed links (S3, R2,
+  GCS, Azure, CloudFront) that will expire before the download finishes get a warning.
+- **Progress windows**: a small window per download; downloads keep running with the main
+  window closed.
 - **One-click cancel with Undo**, checksum verification (md5/sha1/sha256/sha512), queue with
   concurrency limit, speed limit, sort into folders by type, clipboard link detection,
   13 themes.

@@ -26,6 +26,10 @@ pub fn is_native_host_launch() -> bool {
 }
 
 fn socket_path() -> PathBuf {
+    // Lets a test copy run beside the real app without taking its browser traffic.
+    if let Some(p) = std::env::var_os("HAUL_SOCKET") {
+        return PathBuf::from(p);
+    }
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("dev.diy.haul").join("haul.sock")
 }
 
@@ -95,6 +99,9 @@ fn handle(m: &Arc<Manager>, req: Request, show: &dyn Fn()) -> Value {
         Request::Add { url, filename, mut headers } => {
             headers.retain(|(k, _)| crate::engine::header_allowed(k));
             let name = filename.map(|n| n.rsplit(['/', '\\']).next().unwrap_or_default().to_string()).filter(|n| !n.is_empty());
+            if tauri::async_runtime::block_on(m.adopt_link(&url, name.as_deref(), &headers)) {
+                return json!({ "ok": true, "resumed": true });
+            }
             // Clicking download in the browser is an explicit request, so a repeat URL is fine.
             match m.add(&url, None, name, None, None, true, headers) {
                 Ok(_) => json!({ "ok": true }),
