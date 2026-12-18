@@ -122,6 +122,39 @@ fn ensure_on_screen(w: &tauri::WebviewWindow) {
 }
 
 #[tauri::command]
+fn hide_main(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+}
+
+#[tauri::command]
+fn quit_now(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+/// Quitting stops running downloads, so ask first; with nothing running there's nothing to lose.
+pub fn request_quit(app: &tauri::AppHandle) {
+    let running = app.try_state::<Arc<Manager>>().map_or(0, |m| m.tray_summary().active.len());
+    if running == 0 {
+        app.exit(0);
+        return;
+    }
+    show_main_window(app);
+    let _ = app.emit_to("main", "confirm-quit", running);
+}
+
+/// The default menu's Quit terminates outright; this one goes through request_quit.
+fn app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{MenuBuilder, MenuItem, SubmenuBuilder};
+    let quit = MenuItem::with_id(app, "app_quit", "Quit Haul", true, Some("CmdOrCtrl+Q"))?;
+    let haul = SubmenuBuilder::new(app, "Haul").about(None).separator().hide().hide_others().separator().item(&quit).build()?;
+    let edit = SubmenuBuilder::new(app, "Edit").undo().redo().separator().cut().copy().paste().select_all().build()?;
+    let window = SubmenuBuilder::new(app, "Window").minimize().close_window().build()?;
+    MenuBuilder::new(app).items(&[&haul, &edit, &window]).build()
+}
+
+#[tauri::command]
 fn show_main(app: tauri::AppHandle, id: Option<String>) {
     show_main_window(&app);
     if let Some(id) = id {
@@ -241,6 +274,18 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 ensure_on_screen(&w);
             }
+            // Info.plist starts us without a Dock icon so it doesn't flash; bring it back if the
+            // menu bar icon is off.
+            #[cfg(target_os = "macos")]
+            if !m.settings().menu_bar {
+                app.set_activation_policy(tauri::ActivationPolicy::Regular);
+            }
+            app.set_menu(app_menu(app.handle())?)?;
+            app.on_menu_event(|app, ev| {
+                if ev.id().as_ref() == "app_quit" {
+                    request_quit(app);
+                }
+            });
             tray::install(app.handle(), m.clone())?;
             app.manage(m);
             Ok(())
@@ -263,6 +308,8 @@ fn main() {
             move_to_top,
             redownload,
             show_main,
+            hide_main,
+            quit_now,
             cancel,
             remove_soon,
             undo,
@@ -276,7 +323,7 @@ fn main() {
         .run(|app, ev| match ev {
             tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. } => {
                 if label == "main" {
-                    // Downloads keep going with the window closed; the Dock icon brings it back.
+                    // Downloads keep going with the window closed; the menu bar icon brings it back.
                     api.prevent_close();
                     if let Some(w) = app.get_webview_window("main") {
                         let _ = w.hide();

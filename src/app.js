@@ -857,6 +857,16 @@ listen("clipboard-url", (ev) => {
 // "Open Haul" in a progress window jumps to that download here.
 listen("duplicate", (ev) => { dupQueue.push(ev.payload); nextDup(); });
 
+listen("confirm-quit", (ev) => {
+  const dlg = $("#quit-dialog");
+  const n = ev.payload;
+  $("#quit-title").textContent = `${n} download${n === 1 ? " is" : "s are"} running`;
+  if (dlg.open) return;
+  dlg.returnValue = "";
+  dlg.onclose = () => call(dlg.returnValue === "quit" ? "quit_now" : "hide_main");
+  dlg.showModal();
+});
+
 listen("open-settings", () => { if (!$("#settings-dialog").open) openSettings(); });
 
 let doneToast = null;

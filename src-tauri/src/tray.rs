@@ -34,10 +34,21 @@ pub fn install(app: &AppHandle, m: Arc<Manager>) -> tauri::Result<()> {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut in_menu_bar = None;
         loop {
             tick.tick().await;
             let s = m.settings();
-            let _ = tray.set_visible(s.menu_bar);
+            if in_menu_bar != Some(s.menu_bar) {
+                in_menu_bar = Some(s.menu_bar);
+                let _ = tray.set_visible(s.menu_bar);
+                // Lives in the menu bar only; with that icon turned off the Dock is the only way back in.
+                #[cfg(target_os = "macos")]
+                let _ = app.set_activation_policy(if s.menu_bar {
+                    tauri::ActivationPolicy::Accessory
+                } else {
+                    tauri::ActivationPolicy::Regular
+                });
+            }
             if !s.menu_bar {
                 continue;
             }
@@ -138,7 +149,7 @@ fn on_menu(app: &AppHandle, m: &Arc<Manager>, id: &str) {
         "resume_all" => m.resume_all(),
         "start_queue" => m.start_queue_now(),
         "cancel_done" => m.cancel_when_done(),
-        "quit" => app.exit(0),
+        "quit" => crate::request_quit(app),
         "show" => crate::show_main_window(app),
         "settings" => {
             crate::show_main_window(app);
