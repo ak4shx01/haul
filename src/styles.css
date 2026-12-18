@@ -41,7 +41,7 @@ button.icon { padding: 6px; display: grid; place-items: center; color: var(--mut
 button.icon:hover { background: var(--raised); color: var(--text); }
 button.icon svg { width: 17px; height: 17px; fill: currentColor; }
 
-input[type=text], input[type=number] {
+input[type=text], input[type=number], input[type=time], select {
   font: inherit; color: var(--text);
   background: var(--bg);
   border: 1px solid var(--line); border-radius: 7px;
@@ -222,6 +222,10 @@ dialog output { color: var(--text); font-weight: 600; margin-left: 4px; }
 input[type=range] { width: 100%; margin-top: 6px; }
 .row { display: flex; gap: 8px; align-items: center; }
 .unit { color: var(--muted); }
+input.time { width: auto; margin: 0 2px; padding: 3px 6px; font: inherit; }
+dialog label.inline { display: flex; align-items: center; gap: 10px; color: var(--text); font-size: 13px; }
+dialog select { width: auto; padding: 4px 8px; }
+p.hint.sub { margin: 4px 0 0 24px; }
 .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
 .muted { color: var(--muted); }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }

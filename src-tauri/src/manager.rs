@@ -68,6 +68,9 @@ pub struct Record {
     pub offline: bool,
     #[serde(default)]
     pub auto_retries: u32,
+    /// The user asked for this one now, so the schedule doesn't hold it back.
+    #[serde(default)]
+    pub now: bool,
     pub added_at: u64,
     pub finished_at: Option<u64>,
     /// The `.part` file exists and `segments` describe what's in it.
@@ -183,6 +186,7 @@ impl Download {
             pending,
             undo_secs_left,
             link_expires_at: util::link_expiry_ms(&self.rec.lock().url),
+            scheduled: false,
         }
     }
 }
@@ -206,6 +210,8 @@ pub struct Snapshot {
     /// When a signed link stops working, if its URL says so.
     link_expires_at: Option<u64>,
     undo_secs_left: Option<u64>,
+    /// Queued and held back by the schedule.
+    scheduled: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -232,6 +238,14 @@ pub struct Settings {
     pub progress_window_position: String,
     /// Where the user last dragged a progress window (logical px), for "remember".
     pub progress_window_last: Option<(f64, f64)>,
+    /// Only run the queue between `schedule_start` and `schedule_stop` (local "HH:MM").
+    pub schedule_enabled: bool,
+    pub schedule_start: String,
+    pub schedule_stop: String,
+    /// nothing, sleep, shutdown or quit, once every download has finished.
+    pub when_done: String,
+    pub menu_bar: bool,
+    pub menu_bar_speed: bool,
 }
 
 impl Default for Settings {
@@ -250,6 +264,12 @@ impl Default for Settings {
             notify_on_finish: true,
             progress_window_position: "top-right".into(),
             progress_window_last: None,
+            schedule_enabled: false,
+            schedule_start: "01:00".into(),
+            schedule_stop: "07:00".into(),
+            when_done: "nothing".into(),
+            menu_bar: true,
+            menu_bar_speed: true,
         }
     }
 }
@@ -323,7 +343,13 @@ pub struct Manager {
     /// Connections each host put up with last time it throttled us, so the next download
     /// starts there instead of being refused first.
     host_limits: Mutex<std::collections::HashMap<String, usize>>,
+    /// Something finished since the queue was last idle, so running dry counts as "all done".
+    finished_some: std::sync::atomic::AtomicBool,
+    /// The "when done" action and when it fires; cleared if more work turns up or it's cancelled.
+    when_done_at: Mutex<Option<(String, Instant)>>,
 }
+
+const WHEN_DONE_SECS: u64 = 60;
 
 /// After this many tries on its own, an offline download waits for the user.
 const MAX_AUTO_RETRIES: u32 = 30;
@@ -359,6 +385,8 @@ impl Manager {
             dismissed: Default::default(),
             placed_at: Default::default(),
             host_limits: Mutex::new(read_json(&data_dir.join("hosts.json")).unwrap_or_default()),
+            finished_some: Default::default(),
+            when_done_at: Mutex::new(None),
         })
     }
 
@@ -376,6 +404,12 @@ impl Manager {
                 let active = me.downloads.lock().iter().any(|d| d.status() == Status::Downloading);
                 if active && n % 4 == 0 {
                     me.save();
+                }
+                if n % 4 == 0 {
+                    me.check_when_done();
+                }
+                if n % 20 == 0 {
+                    me.enforce_schedule();
                 }
                 if n % 30 == 0 {
                     let me = me.clone();
@@ -396,6 +430,7 @@ impl Manager {
     }
 
     pub fn list(&self) -> Vec<Snapshot> {
+        let open = self.schedule_open();
         self.downloads
             .lock()
             .iter()
@@ -403,6 +438,7 @@ impl Manager {
             .map(|(i, d)| {
                 let mut s = d.snapshot();
                 s.order = i;
+                s.scheduled = !open && s.rec.status == Status::Queued && !s.rec.now;
                 s
             })
             .collect()
@@ -505,6 +541,7 @@ impl Manager {
             link_expired: false,
             offline: false,
             auto_retries: 0,
+            now: false,
             added_at: util::now_ms(),
             finished_at: None,
             started: false,
@@ -524,7 +561,11 @@ impl Manager {
         let d = self.find(id)?;
         match d.status() {
             Status::Downloading | Status::Queued | Status::Verifying => {
-                d.set_status(Status::Paused);
+                {
+                    let mut r = d.rec.lock();
+                    r.status = Status::Paused;
+                    r.now = false;
+                }
                 if let Some(t) = d.cancel.lock().take() {
                     t.cancel();
                 }
@@ -551,10 +592,27 @@ impl Manager {
                 r.offline = false;
                 r.auto_retries = 0;
             }
+            r.now = true;
         }
         self.save();
         self.schedule();
         Ok(())
+    }
+
+    /// Starts a download the schedule is holding back.
+    pub fn start_now(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.resume(id)
+    }
+
+    pub fn start_queue_now(self: &Arc<Self>) {
+        for d in self.downloads.lock().iter() {
+            let mut r = d.rec.lock();
+            if r.status == Status::Queued {
+                r.now = true;
+            }
+        }
+        self.save();
+        self.schedule();
     }
 
     pub fn pause_all(self: &Arc<Self>) {
@@ -821,6 +879,7 @@ impl Manager {
 
     fn schedule(self: &Arc<Self>) {
         let max = self.settings.lock().max_concurrent.max(1) as usize;
+        let open = self.schedule_open();
         let list = self.downloads.lock().clone();
         let mut running = list
             .iter()
@@ -831,6 +890,9 @@ impl Manager {
                 break;
             }
             if d.status() != Status::Queued || d.active.load(Ordering::Acquire) {
+                continue;
+            }
+            if !open && !d.rec.lock().now {
                 continue;
             }
             let token = CancellationToken::new();
@@ -857,6 +919,7 @@ impl Manager {
             let notify = self.settings.lock().notify_on_finish;
             match &result {
                 Ok(()) => {
+                    self.finished_some.store(true, Ordering::Release);
                     let r = d.rec.lock().clone();
                     self.finish_progress_window(&r.id);
                     if notify {
@@ -1108,6 +1171,95 @@ impl Manager {
         Ok(())
     }
 
+    pub fn schedule_open(&self) -> bool {
+        let s = self.settings.lock();
+        if !s.schedule_enabled {
+            return true;
+        }
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        in_window(&s.schedule_start, &s.schedule_stop, now.hour() * 60 + now.minute())
+    }
+
+    /// Outside the window, downloads the schedule started go back to the queue for next time.
+    fn enforce_schedule(self: &Arc<Self>) {
+        if !self.schedule_open() {
+            let running: Vec<_> = self
+                .downloads
+                .lock()
+                .iter()
+                .filter(|d| d.status() == Status::Downloading && !d.rec.lock().now)
+                .cloned()
+                .collect();
+            for d in &running {
+                d.set_status(Status::Queued);
+                if let Some(t) = d.cancel.lock().take() {
+                    t.cancel();
+                }
+                self.finish_progress_window(&d.id());
+            }
+            if !running.is_empty() {
+                self.save();
+            }
+        }
+        self.schedule();
+    }
+
+    pub fn when_done_left(&self) -> Option<(String, u64)> {
+        self.when_done_at
+            .lock()
+            .as_ref()
+            .map(|(a, at)| (a.clone(), at.saturating_duration_since(Instant::now()).as_secs()))
+    }
+
+    pub fn cancel_when_done(&self) {
+        *self.when_done_at.lock() = None;
+        self.finished_some.store(false, Ordering::Release);
+        let _ = self.app.emit("when-done", None::<(String, u64)>);
+    }
+
+    fn check_when_done(self: &Arc<Self>) {
+        let action = self.settings.lock().when_done.clone();
+        let busy = self.downloads.lock().iter().any(|d| {
+            let r = d.rec.lock();
+            matches!(r.status, Status::Downloading | Status::Verifying | Status::Queued) || (r.status == Status::Failed && r.offline)
+        });
+        if action == "nothing" || busy {
+            if self.when_done_at.lock().take().is_some() {
+                let _ = self.app.emit("when-done", None::<(String, u64)>);
+            }
+            if action == "nothing" {
+                self.finished_some.store(false, Ordering::Release);
+            }
+            return;
+        }
+        if !self.finished_some.load(Ordering::Acquire) {
+            return;
+        }
+        let due = {
+            let mut at = self.when_done_at.lock();
+            match &*at {
+                None => {
+                    *at = Some((action.clone(), Instant::now() + Duration::from_secs(WHEN_DONE_SECS)));
+                    let verb = match action.as_str() {
+                        "sleep" => "put your Mac to sleep",
+                        "shutdown" => "shut down your Mac",
+                        _ => "quit",
+                    };
+                    self.notify("All downloads finished", &format!("Haul will {verb} in a minute. Open Haul to cancel."));
+                    false
+                }
+                Some((_, when)) => Instant::now() >= *when,
+            }
+        };
+        let _ = self.app.emit("when-done", self.when_done_left());
+        if due {
+            self.cancel_when_done();
+            self.save();
+            run_when_done(&self.app, &action);
+        }
+    }
+
     /// Only a throttled run can lower a host's limit: an unthrottled one may simply have had
     /// little left to fetch, which says nothing about what the server allows.
     fn remember_host_limit(&self, host: &str, allowed: usize, target: usize, throttled: bool) {
@@ -1311,6 +1463,40 @@ impl Manager {
     }
 }
 
+/// `HH:MM` strings; a window like 23:00–07:00 wraps past midnight. Equal times mean all day.
+fn in_window(start: &str, stop: &str, now_min: u32) -> bool {
+    let parse = |t: &str| {
+        let (h, m) = t.trim().split_once(':')?;
+        Some(h.parse::<u32>().ok()?.min(23) * 60 + m.parse::<u32>().ok()?.min(59))
+    };
+    let (Some(a), Some(b)) = (parse(start), parse(stop)) else { return true };
+    match a.cmp(&b) {
+        std::cmp::Ordering::Equal => true,
+        std::cmp::Ordering::Less => (a..b).contains(&now_min),
+        std::cmp::Ordering::Greater => now_min >= a || now_min < b,
+    }
+}
+
+fn run_when_done(app: &AppHandle, action: &str) {
+    // Lets tests check the action fires without sleeping or shutting down the machine.
+    if let Some(log) = std::env::var_os("HAUL_WHEN_DONE_LOG") {
+        let _ = std::fs::write(log, action);
+        return;
+    }
+    match action {
+        "sleep" => {
+            let _ = std::process::Command::new("pmset").arg("sleepnow").spawn();
+        }
+        "shutdown" => {
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", "tell application \"System Events\" to shut down"])
+                .spawn();
+        }
+        "quit" => app.exit(0),
+        _ => {}
+    }
+}
+
 fn host_of(url: &str) -> String {
     url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default()
 }
@@ -1394,6 +1580,43 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) {
     }
 }
 
+/// What the menu bar shows.
+pub struct TraySummary {
+    /// id, name, percent (if size known), bytes/s
+    pub active: Vec<(String, String, Option<u64>, u64)>,
+    pub speed: u64,
+    pub paused: usize,
+    pub queued: usize,
+    /// Queued downloads waiting for the schedule, and when it opens.
+    pub scheduled: Option<(usize, String)>,
+    pub when_done: Option<(String, u64)>,
+}
+
+impl Manager {
+    pub fn tray_summary(&self) -> TraySummary {
+        let list = self.list();
+        let mut t = TraySummary { active: vec![], speed: 0, paused: 0, queued: 0, scheduled: None, when_done: self.when_done_left() };
+        let mut held = 0;
+        for s in &list {
+            match s.rec.status {
+                Status::Downloading | Status::Verifying => {
+                    let pct = s.rec.size.filter(|&n| n > 0).map(|n| s.downloaded * 100 / n);
+                    t.active.push((s.rec.id.clone(), s.rec.file_name.clone(), pct, s.speed));
+                    t.speed += s.speed;
+                }
+                Status::Paused => t.paused += 1,
+                Status::Queued if s.scheduled => held += 1,
+                Status::Queued => t.queued += 1,
+                _ => {}
+            }
+        }
+        if held > 0 {
+            t.scheduled = Some((held, self.settings.lock().schedule_start.clone()));
+        }
+        t
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1409,6 +1632,18 @@ mod tests {
         // 3 MB at 1 MB/s, minus the quarter-second burst allowance.
         let secs = t.elapsed().as_secs_f64();
         assert!((2.5..3.5).contains(&secs), "took {secs:.2}s");
+    }
+
+    #[test]
+    fn schedule_window() {
+        assert!(in_window("01:00", "07:00", 3 * 60));
+        assert!(!in_window("01:00", "07:00", 7 * 60));
+        assert!(!in_window("01:00", "07:00", 12 * 60));
+        assert!(in_window("23:00", "06:30", 23 * 60 + 30));
+        assert!(in_window("23:00", "06:30", 2 * 60));
+        assert!(!in_window("23:00", "06:30", 6 * 60 + 30));
+        assert!(in_window("09:00", "09:00", 0));
+        assert!(in_window("junk", "07:00", 12 * 60));
     }
 
     #[test]

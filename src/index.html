@@ -11,7 +11,7 @@
 <body>
   <header class="top" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 3h3v8h4l-5.5 6-5.5-6h4z"/><rect x="5" y="19" width="14" height="2" rx="1"/></svg>
+      <svg viewBox="0 0 36 36" aria-hidden="true"><path d="M10 7 H16.6 V31.5 L4 18 H10 Z"/><path d="M19.4 4 H26 V18 H32 L19.4 31.5 Z"/></svg>
       <span data-tauri-drag-region>Haul</span>
     </div>
     <form id="add-form" class="url">
@@ -144,7 +144,22 @@
         </div>
       </label>
       <label class="check"><input id="s-notify" type="checkbox" /> Notify me when a download finishes or fails</label>
-      <p class="muted hint">Closing the main window doesn't stop downloads. Click Haul in the Dock to bring it back, or quit with ⌘Q.</p>
+      <div class="set-sec">Schedule</div>
+      <label class="check"><input id="s-sched" type="checkbox" /> Only download between
+        <input id="s-sched-start" class="time" type="time" /> and <input id="s-sched-stop" class="time" type="time" /></label>
+      <p class="muted hint sub">Downloads added outside these hours wait for them. "Start now" on a download runs it anyway.</p>
+      <label class="inline">When all downloads finish
+        <select id="s-done">
+          <option value="nothing">Do nothing</option>
+          <option value="sleep">Put the Mac to sleep</option>
+          <option value="shutdown">Shut down the Mac</option>
+          <option value="quit">Quit Haul</option>
+        </select>
+      </label>
+      <div class="set-sec">Menu bar</div>
+      <label class="check"><input id="s-menubar" type="checkbox" /> Show Haul in the menu bar</label>
+      <label class="check sub"><input id="s-menubar-speed" type="checkbox" /> Show download speed next to it</label>
+      <p class="muted hint">Closing the main window doesn't stop downloads. Click Haul in the Dock or the menu bar to bring it back, or quit with ⌘Q.</p>
       <div class="actions">
         <button value="cancel" class="ghost">Cancel</button>
         <button id="s-save" class="primary">Save</button>

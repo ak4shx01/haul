@@ -3,6 +3,7 @@
 mod bridge;
 mod engine;
 mod manager;
+mod tray;
 mod util;
 
 use std::path::PathBuf;
@@ -53,6 +54,16 @@ fn resume(m: Mgr, id: String) -> Result<(), String> {
 #[tauri::command]
 fn pause_all(m: Mgr) {
     m.pause_all()
+}
+
+#[tauri::command]
+fn start_now(m: Mgr, id: String) -> Result<(), String> {
+    m.start_now(&id)
+}
+
+#[tauri::command]
+fn cancel_when_done(m: Mgr) {
+    m.cancel_when_done()
 }
 
 #[tauri::command]
@@ -225,6 +236,7 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 ensure_on_screen(&w);
             }
+            tray::install(app.handle(), m.clone())?;
             app.manage(m);
             Ok(())
         })
@@ -249,7 +261,9 @@ fn main() {
             cancel,
             remove_soon,
             undo,
-            disk_info
+            disk_info,
+            start_now,
+            cancel_when_done
         ])
         .build(tauri::generate_context!())
         .expect("error while building Haul")

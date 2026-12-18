@@ -140,7 +140,7 @@ function statusText(d) {
       if (d.retrying > 0 && d.retrying >= d.active_connections) return "Reconnecting…";
       return d.eta != null ? `${duration(d.eta)} left` : "Downloading";
     case "verifying": return "Verifying…";
-    case "queued": return "Queued";
+    case "queued": return d.scheduled ? `Waiting for ${scheduleStart}` : "Queued";
     case "paused": return "Paused";
     case "completed": return "Done";
     case "failed": return d.link_expired ? "Link expired" : d.offline ? "Waiting for network" : "Failed";
@@ -299,6 +299,7 @@ function actionsFor(d) {
     a.push({ label: "Remove", key: "⌫", run: () => removeWithUndo([d]), danger: true });
     return a;
   }
+  if (d.scheduled) a.push({ label: "Start now", run: () => call("start_now", { id }), primary: true });
   if (["downloading", "queued", "verifying"].includes(d.status)) a.push({ label: "Pause", key: "Space", run: () => call("pause", { id }) });
   if (d.status === "paused") a.push({ label: "Resume", key: "Space", run: () => call("resume", { id }), primary: true });
   if (d.status === "failed" && d.link_expired) a.push({ label: "Paste new link…", run: () => openRefresh(d), primary: true });
@@ -663,6 +664,7 @@ function openRefresh(d) {
 let settingsDir = "";
 let savedTheme = themeChoice;
 let loadedSettings = {};
+let scheduleStart = "01:00";
 let popupPos = "top-right";
 const setPos = (p) => {
   popupPos = p;
@@ -710,6 +712,13 @@ async function openSettings() {
   $("#s-popup-top").checked = s.progress_window_on_top;
   $("#s-popup-top").disabled = !s.show_progress_window;
   $("#s-notify").checked = s.notify_on_finish;
+  $("#s-sched").checked = s.schedule_enabled;
+  $("#s-sched-start").value = s.schedule_start;
+  $("#s-sched-stop").value = s.schedule_stop;
+  $("#s-done").value = s.when_done;
+  $("#s-menubar").checked = s.menu_bar;
+  $("#s-menubar-speed").checked = s.menu_bar_speed;
+  $("#s-menubar-speed").disabled = !s.menu_bar;
   const dlg = $("#settings-dialog");
   dlg.onclose = () => { if (dlg.returnValue !== "saved") { themeChoice = savedTheme; applyTheme(themeChoice); } };
   dlg.returnValue = "";
@@ -723,6 +732,7 @@ $("#s-popup").addEventListener("change", (e) => {
   $("#s-pos").classList.toggle("off", !e.target.checked);
 });
 $("#s-limit-on").addEventListener("change", (e) => ($("#s-limit").disabled = !e.target.checked));
+$("#s-menubar").addEventListener("change", (e) => ($("#s-menubar-speed").disabled = !e.target.checked));
 $("#s-pick").addEventListener("click", async () => {
   const dir = await dialogApi.open({ directory: true, defaultPath: settingsDir || undefined });
   if (dir) { settingsDir = dir; $("#s-dir-text").textContent = prettyPath(dir); }
@@ -746,8 +756,15 @@ $("#s-save").addEventListener("click", async (e) => {
       progress_window_close_pauses: $("#s-popup-pause").checked,
       progress_window_on_top: $("#s-popup-top").checked,
       notify_on_finish: $("#s-notify").checked,
+      schedule_enabled: $("#s-sched").checked,
+      schedule_start: $("#s-sched-start").value || "01:00",
+      schedule_stop: $("#s-sched-stop").value || "07:00",
+      when_done: $("#s-done").value,
+      menu_bar: $("#s-menubar").checked,
+      menu_bar_speed: $("#s-menubar-speed").checked,
     },
   });
+  scheduleStart = $("#s-sched-start").value || "01:00";
   localStorage.setItem("haul-theme", themeChoice);
   savedTheme = themeChoice;
   $("#settings-dialog").returnValue = "saved";
@@ -793,6 +810,18 @@ listen("clipboard-url", (ev) => {
 /* ---------- boot ---------- */
 
 // "Open Haul" in a progress window jumps to that download here.
+listen("open-settings", () => { if (!$("#settings-dialog").open) openSettings(); });
+
+let doneToast = null;
+const DONE_VERB = { sleep: "Putting your Mac to sleep", shutdown: "Shutting down your Mac", quit: "Quitting Haul" };
+listen("when-done", (ev) => {
+  if (!ev.payload) { doneToast?.remove(); doneToast = null; return; }
+  const [action, secs] = ev.payload;
+  const text = `All downloads finished. ${DONE_VERB[action] || "Finishing"} in <b>${secs}s</b>.`;
+  if (doneToast?.isConnected) { doneToast.querySelector("p").innerHTML = text; return; }
+  doneToast = toast(text, { timeout: 0, actions: [["Cancel", () => call("cancel_when_done"), "primary"]] });
+});
+
 listen("select", (ev) => {
   filter = "all";
   selected = new Set([ev.payload]);
@@ -819,6 +848,7 @@ listen("downloads", (ev) => {
     const m = dl.match(/^(\/Users\/[^/]+|\/home\/[^/]+)/);
     HOME = m ? m[1] : "";
     themeChoice = savedTheme = s.theme || "system";
+    scheduleStart = s.schedule_start || "01:00";
     localStorage.setItem("haul-theme", themeChoice);
     applyTheme(themeChoice);
   } catch {}
