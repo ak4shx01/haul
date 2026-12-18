@@ -1,0 +1,1243 @@
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager as _, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_notification::NotificationExt;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use crate::engine::{self, DlError, Job, Segment, UNKNOWN_END};
+use crate::util;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Queued,
+    Downloading,
+    Paused,
+    Verifying,
+    Completed,
+    Failed,
+    /// Stopped by the user and the partial file discarded; Retry starts over.
+    Cancelled,
+}
+
+/// An undoable action waiting out its grace period.
+#[derive(Clone, Copy, PartialEq)]
+enum PendingKind {
+    Cancel,
+    Remove { delete_file: bool },
+}
+
+struct Pending {
+    kind: PendingKind,
+    token: CancellationToken,
+    prev: Status,
+    until: Instant,
+}
+
+pub const UNDO_SECS: u64 = 10;
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Record {
+    pub id: String,
+    pub url: String,
+    pub dir: PathBuf,
+    pub file_name: String,
+    /// User typed a name, so the server-suggested one must not replace it.
+    #[serde(default)]
+    pub custom_name: bool,
+    /// Sort into a per-type subfolder once the real file name is known.
+    #[serde(default)]
+    pub auto_sort: bool,
+    pub size: Option<u64>,
+    pub resumable: bool,
+    pub connections: u32,
+    pub checksum: Option<String>,
+    pub status: Status,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub link_expired: bool,
+    pub added_at: u64,
+    pub finished_at: Option<u64>,
+    /// The `.part` file exists and `segments` describe what's in it.
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default)]
+    pub segments: Vec<[u64; 3]>,
+    /// Strong ETag from the first probe; a replacement link with the same one is the same file.
+    #[serde(default)]
+    pub etag: Option<String>,
+}
+
+pub struct Download {
+    pub rec: Mutex<Record>,
+    pub segments: Arc<Mutex<Vec<Arc<Segment>>>>,
+    cancel: Mutex<Option<CancellationToken>>,
+    file: Mutex<Option<Arc<File>>>,
+    speed: Mutex<(u64, f64)>,
+    health: Arc<engine::Health>,
+    /// A run task is alive (possibly still winding down after a pause). Never start a second one:
+    /// two runs would both advance the same segments and skip bytes.
+    active: std::sync::atomic::AtomicBool,
+    pending: Mutex<Option<Pending>>,
+}
+
+impl Download {
+    fn new(rec: Record) -> Arc<Self> {
+        let segs = rec.segments.iter().map(|[s, e, p]| Segment::new(*s, *e, *p)).collect();
+        Arc::new(Self {
+            rec: Mutex::new(rec),
+            segments: Arc::new(Mutex::new(segs)),
+            cancel: Mutex::new(None),
+            file: Mutex::new(None),
+            speed: Mutex::new((0, 0.0)),
+            health: Default::default(),
+            active: Default::default(),
+            pending: Mutex::new(None),
+        })
+    }
+
+    fn id(&self) -> String {
+        self.rec.lock().id.clone()
+    }
+
+    fn status(&self) -> Status {
+        self.rec.lock().status
+    }
+
+    fn set_status(&self, s: Status) {
+        self.rec.lock().status = s;
+    }
+
+    fn downloaded(&self) -> u64 {
+        self.segments.lock().iter().map(|s| s.done_bytes()).sum()
+    }
+
+    fn seg_snapshot(&self) -> Vec<[u64; 3]> {
+        self.segments.lock().iter().map(|s| s.snapshot()).collect()
+    }
+
+    fn part_path(&self) -> PathBuf {
+        let r = self.rec.lock();
+        util::part_path(&r.dir, &r.file_name)
+    }
+
+    fn final_path(&self) -> PathBuf {
+        let r = self.rec.lock();
+        r.dir.join(&r.file_name)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let rec = self.rec.lock().clone();
+        let segs = self.seg_snapshot();
+        let downloaded: u64 = segs.iter().map(|[s, e, p]| (*p).min(*e).saturating_sub(*s)).sum();
+        let speed = self.speed.lock().1;
+        let active = if rec.status == Status::Downloading { self.health.workers.load(Ordering::Relaxed) } else { 0 };
+        let eta = match (rec.size, rec.status) {
+            (Some(size), Status::Downloading) if speed > 1.0 => Some((size.saturating_sub(downloaded) as f64 / speed) as u64),
+            _ => None,
+        };
+        let file_missing = rec.status == Status::Completed && !rec.dir.join(&rec.file_name).exists();
+        // One lock, released here: a guard taken inside the struct literal below would live to the
+        // end of the statement, and locking it again for the next field deadlocks.
+        let (pending, undo_secs_left) = match self.pending.lock().as_ref() {
+            Some(p) => (
+                Some(match p.kind {
+                    PendingKind::Cancel => "cancel",
+                    PendingKind::Remove { .. } => "remove",
+                }),
+                Some(p.until.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64),
+            ),
+            None => (None, None),
+        };
+        let mut rec = rec;
+        // UNKNOWN_END would lose precision as a JS number, so report the bytes seen so far instead.
+        rec.segments = segs.into_iter().map(|[s, e, p]| [s, if e == UNKNOWN_END { p } else { e }, p]).collect();
+        Snapshot {
+            rec,
+            downloaded,
+            speed: speed as u64,
+            eta,
+            active_connections: active,
+            retrying: self.health.retrying.load(Ordering::Relaxed),
+            last_error: self.health.last_error.lock().clone(),
+            order: 0,
+            file_missing,
+            pending,
+            undo_secs_left,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct Snapshot {
+    #[serde(flatten)]
+    rec: Record,
+    downloaded: u64,
+    speed: u64,
+    eta: Option<u64>,
+    active_connections: usize,
+    retrying: usize,
+    last_error: Option<String>,
+    /// Position in the queue; queued items start in this order.
+    order: usize,
+    /// Finished, but the file is no longer where Haul saved it.
+    file_missing: bool,
+    /// "cancel" or "remove" while the action can still be undone.
+    pending: Option<&'static str>,
+    undo_secs_left: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Settings {
+    pub download_dir: PathBuf,
+    pub max_concurrent: u32,
+    pub connections: u32,
+    pub sort_by_type: bool,
+    pub clipboard_watch: bool,
+    /// KB/s across all downloads, 0 = unlimited.
+    pub speed_limit_kbps: u64,
+    /// UI theme id, or "system" to follow the macOS appearance.
+    pub theme: String,
+    /// Small always-on-top window per running download.
+    pub show_progress_window: bool,
+    /// Closing that window pauses its download (otherwise it just hides it).
+    pub progress_window_close_pauses: bool,
+    /// macOS notification when a download finishes or fails.
+    pub notify_on_finish: bool,
+    /// top-right, top-left, bottom-right, bottom-left, center, or remember.
+    pub progress_window_position: String,
+    /// Where the user last dragged a progress window (logical px), for "remember".
+    pub progress_window_last: Option<(f64, f64)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            download_dir: dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from(".")),
+            max_concurrent: 3,
+            connections: 8,
+            sort_by_type: false,
+            clipboard_watch: true,
+            speed_limit_kbps: 0,
+            theme: "system".into(),
+            show_progress_window: true,
+            progress_window_close_pauses: false,
+            notify_on_finish: true,
+            progress_window_position: "top-right".into(),
+            progress_window_last: None,
+        }
+    }
+}
+
+pub struct RateLimiter {
+    bps: AtomicU64,
+    state: Mutex<(Instant, f64)>,
+}
+
+impl RateLimiter {
+    pub(crate) fn new(bps: u64) -> Self {
+        Self { bps: AtomicU64::new(bps), state: Mutex::new((Instant::now(), 0.0)) }
+    }
+
+    fn set(&self, bps: u64) {
+        self.bps.store(bps, Ordering::Relaxed);
+    }
+
+    /// Token bucket shared by every worker; the balance may go negative and the caller sleeps it off.
+    pub async fn acquire(&self, n: u64, token: &CancellationToken) {
+        let bps = self.bps.load(Ordering::Relaxed);
+        if bps == 0 {
+            return;
+        }
+        let wait = {
+            let mut s = self.state.lock();
+            let now = Instant::now();
+            let refill = now.duration_since(s.0).as_secs_f64() * bps as f64;
+            s.0 = now;
+            s.1 = (s.1 + refill).min(bps as f64 / 4.0) - n as f64;
+            if s.1 < 0.0 { Duration::from_secs_f64(-s.1 / bps as f64) } else { Duration::ZERO }
+        };
+        if !wait.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = token.cancelled() => {}
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct DiskInfo {
+    free: Option<u64>,
+    total: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct ProbeInfo {
+    file_name: String,
+    size: Option<u64>,
+    resumable: bool,
+    dir: PathBuf,
+    free_space: Option<u64>,
+    fits: bool,
+    duplicate: bool,
+}
+
+pub struct Manager {
+    app: AppHandle,
+    client: Client,
+    data_dir: PathBuf,
+    downloads: Mutex<Vec<Arc<Download>>>,
+    settings: Mutex<Settings>,
+    limiter: Arc<RateLimiter>,
+    save_lock: Mutex<()>,
+    /// Downloads whose progress window the user closed; don't reopen it until they resume.
+    dismissed: Mutex<std::collections::HashSet<String>>,
+    /// When each progress window was placed, so its own initial move isn't taken as the user's.
+    placed_at: Mutex<std::collections::HashMap<String, Instant>>,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+impl Manager {
+    pub fn new(app: AppHandle, data_dir: PathBuf) -> Arc<Self> {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let settings: Settings = read_json(&data_dir.join("settings.json")).unwrap_or_default();
+        let mut records: Vec<Record> = read_json(&data_dir.join("downloads.json")).unwrap_or_default();
+        for r in &mut records {
+            // Anything mid-flight when the app last quit picks up where it left off.
+            if matches!(r.status, Status::Downloading | Status::Verifying) {
+                r.status = Status::Queued;
+            }
+        }
+        let client = Client::builder()
+            .user_agent(concat!("Haul/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .expect("http client");
+        Arc::new(Self {
+            app,
+            client,
+            data_dir,
+            limiter: Arc::new(RateLimiter::new(settings.speed_limit_kbps * 1024)),
+            settings: Mutex::new(settings),
+            downloads: Mutex::new(records.into_iter().map(Download::new).collect()),
+            save_lock: Mutex::new(()),
+            dismissed: Default::default(),
+            placed_at: Default::default(),
+        })
+    }
+
+    pub fn start(self: &Arc<Self>) {
+        self.schedule();
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            let mut n = 0u64;
+            loop {
+                tick.tick().await;
+                n += 1;
+                me.update_speeds();
+                let _ = me.app.emit("downloads", me.list());
+                let active = me.downloads.lock().iter().any(|d| d.status() == Status::Downloading);
+                if active && n % 4 == 0 {
+                    me.save();
+                }
+            }
+        });
+    }
+
+    fn update_speeds(&self) {
+        for d in self.downloads.lock().iter() {
+            let now = d.downloaded();
+            let mut sp = d.speed.lock();
+            let inst = now.saturating_sub(sp.0) as f64 * 2.0;
+            sp.1 = if d.status() == Status::Downloading { sp.1 * 0.7 + inst * 0.3 } else { 0.0 };
+            sp.0 = now;
+        }
+    }
+
+    pub fn list(&self) -> Vec<Snapshot> {
+        self.downloads
+            .lock()
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let mut s = d.snapshot();
+                s.order = i;
+                s
+            })
+            .collect()
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings.lock().clone()
+    }
+
+    pub fn set_settings(self: &Arc<Self>, s: Settings) {
+        self.limiter.set(s.speed_limit_kbps * 1024);
+        *self.settings.lock() = s;
+        self.save_settings();
+        self.schedule();
+    }
+
+    fn find(&self, id: &str) -> Result<Arc<Download>, String> {
+        self.downloads
+            .lock()
+            .iter()
+            .find(|d| d.rec.lock().id == id)
+            .cloned()
+            .ok_or_else(|| "download not found".to_string())
+    }
+
+    fn is_duplicate(&self, url: &str) -> bool {
+        self.downloads.lock().iter().any(|d| d.rec.lock().url == url)
+    }
+
+    pub async fn probe(&self, url: &str, dir: Option<PathBuf>) -> Result<ProbeInfo, String> {
+        let url = validate_url(url)?;
+        let p = engine::probe(&self.client, &url).await.map_err(|e| e.to_string())?;
+        let s = self.settings();
+        let dir = match dir {
+            Some(d) => d,
+            None if s.sort_by_type => s.download_dir.join(util::category_for(&p.file_name)),
+            None => s.download_dir,
+        };
+        let free_space = nearest_existing(&dir).and_then(|d| fs4::available_space(d).ok());
+        let fits = match (p.size, free_space) {
+            (Some(size), Some(free)) => size <= free,
+            _ => true,
+        };
+        Ok(ProbeInfo {
+            file_name: p.file_name,
+            size: p.size,
+            resumable: p.resumable,
+            dir,
+            free_space,
+            fits,
+            duplicate: self.is_duplicate(&url),
+        })
+    }
+
+    pub fn add(
+        self: &Arc<Self>,
+        url: &str,
+        dir: Option<PathBuf>,
+        file_name: Option<String>,
+        connections: Option<u32>,
+        checksum: Option<String>,
+        force: bool,
+    ) -> Result<Snapshot, String> {
+        let url = validate_url(url)?;
+        if !force && self.is_duplicate(&url) {
+            return Err("DUPLICATE: this URL is already in your list".into());
+        }
+        let checksum = checksum.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+        if let Some(c) = &checksum {
+            let (algo, hex) = c.split_once(':').ok_or("checksum must look like sha256:<hex>")?;
+            if !matches!(algo.to_ascii_lowercase().as_str(), "md5" | "sha1" | "sha256" | "sha512") {
+                return Err(format!("unsupported checksum algorithm: {algo}"));
+            }
+            if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("checksum digest must be hex".into());
+            }
+        }
+        let s = self.settings();
+        let custom_name = file_name.as_deref().is_some_and(|n| !n.trim().is_empty());
+        let provisional = url::Url::parse(&url).ok().and_then(|u| util::filename_from_url(&u)).unwrap_or_else(|| "download".into());
+        let rec = Record {
+            id: format!("{:x}{:x}", util::now_ms(), NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+            url,
+            auto_sort: dir.is_none() && s.sort_by_type,
+            dir: dir.unwrap_or(s.download_dir),
+            file_name: util::sanitize_filename(&file_name.filter(|_| custom_name).unwrap_or(provisional)),
+            custom_name,
+            size: None,
+            resumable: false,
+            connections: connections.unwrap_or(s.connections).clamp(1, 32),
+            checksum,
+            status: Status::Queued,
+            error: None,
+            link_expired: false,
+            added_at: util::now_ms(),
+            finished_at: None,
+            started: false,
+            segments: vec![],
+            etag: None,
+        };
+        let d = Download::new(rec);
+        let snap = d.snapshot();
+        self.downloads.lock().push(d);
+        self.save();
+        self.schedule();
+        Ok(snap)
+    }
+
+    pub fn pause(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let d = self.find(id)?;
+        match d.status() {
+            Status::Downloading | Status::Queued | Status::Verifying => {
+                d.set_status(Status::Paused);
+                if let Some(t) = d.cancel.lock().take() {
+                    t.cancel();
+                }
+            }
+            _ => {}
+        }
+        self.save();
+        self.schedule();
+        Ok(())
+    }
+
+    pub fn resume(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let d = self.find(id)?;
+        if d.pending.lock().is_some() {
+            return self.undo(id);
+        }
+        self.dismissed.lock().remove(id);
+        {
+            let mut r = d.rec.lock();
+            if matches!(r.status, Status::Paused | Status::Failed | Status::Cancelled) {
+                r.status = Status::Queued;
+                r.error = None;
+                r.link_expired = false;
+            }
+        }
+        self.save();
+        self.schedule();
+        Ok(())
+    }
+
+    pub fn pause_all(self: &Arc<Self>) {
+        let ids: Vec<String> = self.downloads.lock().iter().map(|d| d.id()).collect();
+        for id in ids {
+            let _ = self.pause(&id);
+        }
+    }
+
+    pub fn resume_all(self: &Arc<Self>) {
+        let ids: Vec<String> = self
+            .downloads
+            .lock()
+            .iter()
+            .filter(|d| d.status() == Status::Paused)
+            .map(|d| d.id())
+            .collect();
+        for id in ids {
+            let _ = self.resume(&id);
+        }
+    }
+
+    pub fn remove(self: &Arc<Self>, id: &str, delete_file: bool) -> Result<(), String> {
+        let d = self.find(id)?;
+        self.downloads.lock().retain(|x| !Arc::ptr_eq(x, &d));
+        if let Some(t) = d.cancel.lock().take() {
+            t.cancel();
+        }
+        self.finish_progress_window(id);
+        let _ = std::fs::remove_file(d.part_path());
+        let mut result = Ok(());
+        if delete_file && d.status() == Status::Completed {
+            let path = d.final_path();
+            if path.exists() {
+                result = trash::delete(&path).map_err(|e| format!("couldn't move to Trash: {e}"));
+            }
+        }
+        self.save();
+        self.schedule();
+        result
+    }
+
+    /// Queued downloads start in list order, so moving one to the front makes it next.
+    pub fn move_to_top(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let d = self.find(id)?;
+        {
+            let mut list = self.downloads.lock();
+            list.retain(|x| !Arc::ptr_eq(x, &d));
+            list.insert(0, d);
+        }
+        self.save();
+        self.schedule();
+        Ok(())
+    }
+
+    pub fn disk_info(&self) -> DiskInfo {
+        let dir = self.settings().download_dir;
+        let base = nearest_existing(&dir).map(Path::to_path_buf).unwrap_or(dir);
+        DiskInfo {
+            free: fs4::available_space(&base).ok(),
+            total: fs4::total_space(&base).ok(),
+        }
+    }
+
+    /// Starts a finished download over from scratch, e.g. after its file was deleted.
+    pub fn redownload(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let d = self.find(id)?;
+        {
+            let mut r = d.rec.lock();
+            r.status = Status::Queued;
+            r.started = false;
+            r.size = None;
+            r.finished_at = None;
+            r.error = None;
+            r.link_expired = false;
+        }
+        d.segments.lock().clear();
+        self.save();
+        self.schedule();
+        Ok(())
+    }
+
+    fn stop(&self, d: &Download) {
+        if let Some(t) = d.cancel.lock().take() {
+            t.cancel();
+        }
+    }
+
+    /// Stops now; after the undo window the partial file is deleted but the entry stays
+    /// in the list as Cancelled so it can be retried.
+    pub fn cancel(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let d = self.find(id)?;
+        let prev = d.status();
+        if matches!(prev, Status::Completed | Status::Cancelled) || d.pending.lock().is_some() {
+            return Ok(());
+        }
+        d.set_status(Status::Cancelled);
+        self.stop(&d);
+        self.finish_progress_window(id);
+        self.start_pending(&d, PendingKind::Cancel, prev);
+        self.save();
+        self.schedule();
+        Ok(())
+    }
+
+    /// Takes the entry off the list after the undo window; until then it's only hidden.
+    pub fn remove_soon(self: &Arc<Self>, id: &str, delete_file: bool) -> Result<(), String> {
+        let d = self.find(id)?;
+        if let Some(p) = d.pending.lock().as_ref() {
+            if matches!(p.kind, PendingKind::Remove { .. }) {
+                return Ok(());
+            }
+        }
+        // Removing during a pending cancel: keep the status it had before the cancel for undo.
+        let prev = d.pending.lock().take().map(|p| {
+            p.token.cancel();
+            p.prev
+        });
+        let prev = prev.unwrap_or_else(|| d.status());
+        if matches!(d.status(), Status::Downloading | Status::Queued | Status::Verifying) {
+            d.set_status(Status::Paused);
+        }
+        self.stop(&d);
+        self.start_pending(&d, PendingKind::Remove { delete_file }, prev);
+        self.save();
+        self.schedule();
+        Ok(())
+    }
+
+    pub fn undo(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let d = self.find(id)?;
+        let Some(p) = d.pending.lock().take() else { return Ok(()) };
+        p.token.cancel();
+        d.set_status(match p.prev {
+            Status::Downloading | Status::Queued | Status::Verifying => Status::Queued,
+            other => other,
+        });
+        self.save();
+        self.schedule();
+        Ok(())
+    }
+
+    fn start_pending(self: &Arc<Self>, d: &Arc<Download>, kind: PendingKind, prev: Status) {
+        let token = CancellationToken::new();
+        let until = Instant::now() + Duration::from_secs(UNDO_SECS);
+        *d.pending.lock() = Some(Pending { kind, token: token.clone(), prev, until });
+        let me = self.clone();
+        let d = d.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(UNDO_SECS)) => me.finalize(&d),
+                _ = token.cancelled() => {}
+            }
+        });
+    }
+
+    fn finalize(self: &Arc<Self>, d: &Arc<Download>) {
+        let Some(p) = d.pending.lock().take() else { return };
+        let id = d.id();
+        match p.kind {
+            PendingKind::Cancel => {
+                let _ = std::fs::remove_file(d.part_path());
+                d.segments.lock().clear();
+                d.rec.lock().started = false;
+                self.finish_progress_window(&id);
+                self.save();
+            }
+            PendingKind::Remove { delete_file } => {
+                if let Err(e) = self.remove(&id, delete_file) {
+                    self.notify("Couldn't remove download", &e);
+                }
+            }
+        }
+    }
+
+    /// Quitting mid-grace-period completes the action rather than leaving it half done.
+    pub fn finalize_all(self: &Arc<Self>) {
+        let list = self.downloads.lock().clone();
+        for d in list {
+            self.finalize(&d);
+        }
+    }
+
+    pub fn clear_completed(&self) {
+        self.downloads.lock().retain(|d| d.status() != Status::Completed);
+        self.save();
+    }
+
+    /// Swaps in another link for the same file (a re-signed CDN URL, a mirror) and keeps the
+    /// bytes already on disk. Works on running downloads too: they pause, switch and continue.
+    pub async fn refresh_url(self: &Arc<Self>, id: &str, url: &str) -> Result<(), String> {
+        let d = self.find(id)?;
+        let url = validate_url(url)?;
+        let p = engine::probe(&self.client, &url).await.map_err(|e| e.to_string())?;
+        let (started, size, etag, status) = {
+            let r = d.rec.lock();
+            (r.started, r.size, r.etag.clone(), r.status)
+        };
+        if status == Status::Completed {
+            return Err("this download has already finished".into());
+        }
+        if started {
+            if size.is_some() && p.size != size {
+                return Err(format!(
+                    "the new link points to a different file ({} instead of {})",
+                    p.size.map(util::human_bytes).unwrap_or("unknown size".into()),
+                    size.map(util::human_bytes).unwrap_or_default()
+                ));
+            }
+            let same_etag = etag.is_some() && etag == p.etag;
+            if !same_etag {
+                // Same size isn't proof (think: a rebuilt installer), so compare real bytes.
+                if let Some((offset, len)) = sample_range(&d.seg_snapshot()) {
+                    match engine::sample_matches(&self.client, &url, &d.part_path(), offset, len).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err("the new link has the same size but different content, so it's a different file".into())
+                        }
+                        Err(e) => return Err(format!("couldn't check the new link is the same file: {e}")),
+                    }
+                }
+            }
+        }
+
+        let was_running = matches!(status, Status::Downloading | Status::Verifying);
+        if was_running {
+            d.set_status(Status::Paused);
+            if let Some(t) = d.cancel.lock().take() {
+                t.cancel();
+            }
+            for _ in 0..200 {
+                if !d.active.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        {
+            let mut r = d.rec.lock();
+            r.url = url;
+            if p.etag.is_some() {
+                r.etag = p.etag;
+            }
+            r.link_expired = false;
+            r.error = None;
+            if was_running || matches!(r.status, Status::Failed | Status::Paused) {
+                r.status = Status::Queued;
+            }
+        }
+        self.save();
+        self.schedule();
+        Ok(())
+    }
+
+    pub fn paths(&self, id: &str) -> Result<(PathBuf, bool), String> {
+        let d = self.find(id)?;
+        let done = d.status() == Status::Completed;
+        Ok((if done { d.final_path() } else { d.part_path() }, done))
+    }
+
+    fn schedule(self: &Arc<Self>) {
+        let max = self.settings.lock().max_concurrent.max(1) as usize;
+        let list = self.downloads.lock().clone();
+        let mut running = list
+            .iter()
+            .filter(|d| matches!(d.status(), Status::Downloading | Status::Verifying))
+            .count();
+        for d in list {
+            if running >= max {
+                break;
+            }
+            if d.status() != Status::Queued || d.active.load(Ordering::Acquire) {
+                continue;
+            }
+            let token = CancellationToken::new();
+            d.set_status(Status::Downloading);
+            d.active.store(true, Ordering::Release);
+            *d.cancel.lock() = Some(token.clone());
+            running += 1;
+            self.open_progress_window(&d);
+            let me = self.clone();
+            tauri::async_runtime::spawn(async move { me.run(d, token).await });
+        }
+    }
+
+    async fn run(self: Arc<Self>, d: Arc<Download>, token: CancellationToken) {
+        let result = self.execute(&d, &token).await;
+        *d.file.lock() = None;
+        // A cancelled token was already taken by pause/remove, and a quick resume may have
+        // stored a fresh one we must not clobber.
+        if !token.is_cancelled() {
+            *d.cancel.lock() = None;
+        }
+        let listed = self.downloads.lock().iter().any(|x| Arc::ptr_eq(x, &d));
+        if listed {
+            let notify = self.settings.lock().notify_on_finish;
+            match &result {
+                Ok(()) => {
+                    let r = d.rec.lock().clone();
+                    self.finish_progress_window(&r.id);
+                    if notify {
+                        self.notify("Download complete", &format!("{} — saved to {}", r.file_name, pretty_dir(&r.dir)));
+                    }
+                }
+                Err(DlError::Cancelled) => {}
+                Err(e) => {
+                    let (id, name) = {
+                        let mut r = d.rec.lock();
+                        r.link_expired = matches!(e, DlError::LinkExpired(_));
+                        r.status = Status::Failed;
+                        r.error = Some(e.to_string());
+                        (r.id.clone(), r.file_name.clone())
+                    };
+                    self.finish_progress_window(&id);
+                    if notify {
+                        let reason = e.to_string();
+                        self.notify("Download failed", &format!("{name} — {}", reason.split(" — ").next().unwrap_or(&reason)));
+                    }
+                }
+            }
+            self.save();
+        }
+        d.active.store(false, Ordering::Release);
+        if listed {
+            self.schedule();
+        }
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        let _ = self.app.notification().builder().title(title).body(body).show();
+    }
+
+    fn open_progress_window(&self, d: &Download) {
+        let (id, name) = {
+            let r = d.rec.lock();
+            (r.id.clone(), r.file_name.clone())
+        };
+        if !self.settings.lock().show_progress_window || self.dismissed.lock().contains(&id) {
+            return;
+        }
+        let label = format!("dl-{id}");
+        if self.app.get_webview_window(&label).is_some() {
+            return;
+        }
+        let stack = self.app.webview_windows().keys().filter(|l| l.starts_with("dl-")).count();
+        let pos = self.progress_window_position(stack);
+        self.placed_at.lock().insert(label.clone(), Instant::now());
+        let app = self.app.clone();
+        // Built off the calling thread: creating a window from inside a sync command can deadlock.
+        tauri::async_runtime::spawn(async move {
+            let mut b = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("popup.html".into()))
+                .title(&name)
+                .inner_size(420.0, 176.0)
+                .resizable(false)
+                .maximizable(false)
+                .always_on_top(true)
+                .focused(false)
+                // Without this the first click only activates the (unfocused) window.
+                .accept_first_mouse(true);
+            if let Some((x, y)) = pos {
+                b = b.position(x, y);
+            }
+            let _ = b.build();
+        });
+    }
+
+    /// Closed by Haul itself (finished, failed or removed): destroy skips the close-requested
+    /// handler, so this never counts as the user closing it.
+    fn finish_progress_window(&self, id: &str) {
+        self.dismissed.lock().remove(id);
+        if let Some(w) = self.app.get_webview_window(&format!("dl-{id}")) {
+            let _ = w.destroy();
+        }
+    }
+
+    fn progress_window_position(&self, stack: usize) -> Option<(f64, f64)> {
+        const W: f64 = 420.0;
+        const H: f64 = 204.0; // 176 content + title bar
+        const MARGIN: f64 = 16.0;
+        let m = self.app.primary_monitor().ok()??;
+        let sf = m.scale_factor();
+        let wa = m.work_area();
+        let (x0, y0) = (wa.position.x as f64 / sf, wa.position.y as f64 / sf);
+        let (w, h) = (wa.size.width as f64 / sf, wa.size.height as f64 / sf);
+        let rows = (((h - MARGIN) / (H + 10.0)).floor() as usize).max(1);
+        let k = (stack % rows) as f64;
+        let step = H + 10.0;
+        let (setting, last) = {
+            let s = self.settings.lock();
+            (s.progress_window_position.clone(), s.progress_window_last)
+        };
+        let (right, bottom) = (x0 + w - W - MARGIN, y0 + h - H - MARGIN);
+        Some(match setting.as_str() {
+            "top-left" => (x0 + MARGIN, y0 + MARGIN + k * step),
+            "bottom-right" => (right, bottom - k * step),
+            "bottom-left" => (x0 + MARGIN, bottom - k * step),
+            "center" => (x0 + (w - W) / 2.0 + k * 24.0, y0 + (h - H) / 2.0 + k * 24.0),
+            "remember" if last.is_some() => {
+                let (x, y) = last.unwrap();
+                // Keep it on screen even if the display it was on is gone.
+                ((x + k * 24.0).clamp(x0, right), (y + k * 24.0).clamp(y0, bottom))
+            }
+            _ => (right, y0 + MARGIN + k * step),
+        })
+    }
+
+    pub fn progress_window_moved(&self, label: &str, x: f64, y: f64) {
+        let fresh = self.placed_at.lock().get(label).is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        if fresh {
+            return;
+        }
+        let mut s = self.settings.lock();
+        if s.progress_window_position == "remember" {
+            s.progress_window_last = Some((x, y));
+        }
+    }
+
+    pub fn save_settings_now(&self) {
+        self.save_settings();
+    }
+
+    pub fn progress_window_closed(self: &Arc<Self>, id: &str) {
+        self.dismissed.lock().insert(id.to_string());
+        if self.settings.lock().progress_window_close_pauses {
+            let _ = self.pause(id);
+        }
+    }
+
+    async fn execute(&self, d: &Arc<Download>, token: &CancellationToken) -> Result<(), DlError> {
+        *d.health.last_error.lock() = None;
+        loop {
+            let started = d.rec.lock().started;
+            if !started {
+                self.prepare(d).await?;
+                break;
+            }
+            let part = d.part_path();
+            if part.exists() {
+                break;
+            }
+            // The partial file vanished (user deleted it), so start over from scratch.
+            d.rec.lock().started = false;
+            d.segments.lock().clear();
+        }
+        if token.is_cancelled() {
+            return Err(DlError::Cancelled);
+        }
+
+        let part = d.part_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part)
+            .map_err(|e| DlError::Fatal(format!("cannot open {}: {e}", part.display())))?;
+        let (url, resumable) = {
+            let r = d.rec.lock();
+            (r.url.clone(), r.resumable)
+        };
+        if !resumable {
+            // Without range support a broken stream can only be restarted from byte 0.
+            for s in d.segments.lock().iter() {
+                s.pos.store(s.start, Ordering::Release);
+            }
+        }
+        let file = Arc::new(file);
+        *d.file.lock() = Some(file.clone());
+
+        let inner = token.child_token();
+        let job = Arc::new(Job {
+            client: self.client.clone(),
+            url,
+            file: file.clone(),
+            token: inner.clone(),
+            resumable,
+            segments: d.segments.clone(),
+            limiter: self.limiter.clone(),
+            health: d.health.clone(),
+        });
+        let mut failure: Option<DlError> = None;
+        // Normally one pass. A throttled worker can retire just as the last one exits,
+        // stranding a range; another pass picks it up.
+        loop {
+            let mut set = JoinSet::new();
+            if engine::start_workers(&job, &mut set) == 0 {
+                break;
+            }
+            while let Some(res) = set.join_next().await {
+                let res = res.unwrap_or_else(|e| Err(DlError::Fatal(format!("worker crashed: {e}"))));
+                if let Err(e) = res {
+                    if failure.is_none() && !matches!(e, DlError::Cancelled) {
+                        failure = Some(e);
+                        inner.cancel();
+                    }
+                }
+            }
+            if failure.is_some() || inner.is_cancelled() {
+                break;
+            }
+        }
+        if token.is_cancelled() {
+            self.save();
+            return Err(DlError::Cancelled);
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+
+        file.sync_all().map_err(|e| DlError::Fatal(format!("flush failed: {e}")))?;
+        let total = d.downloaded();
+        {
+            let mut r = d.rec.lock();
+            if r.size.is_none() {
+                r.size = Some(total);
+            }
+        }
+        drop(job);
+        drop(file);
+        *d.file.lock() = None;
+
+        let checksum = d.rec.lock().checksum.clone();
+        if let Some(spec) = checksum {
+            d.set_status(Status::Verifying);
+            let path = part.clone();
+            let verdict = tokio::task::spawn_blocking(move || util::verify_checksum(&path, &spec))
+                .await
+                .map_err(|e| DlError::Fatal(e.to_string()))?
+                .map_err(DlError::Fatal)?;
+            if token.is_cancelled() {
+                return Err(DlError::Cancelled);
+            }
+            if let Some(actual) = verdict {
+                // Keep nothing from a corrupt download: the next retry starts clean.
+                let _ = std::fs::remove_file(&part);
+                d.rec.lock().started = false;
+                d.segments.lock().clear();
+                return Err(DlError::Fatal(format!("checksum mismatch (got {actual}); the file was discarded")));
+            }
+        }
+
+        let (dir, name) = {
+            let r = d.rec.lock();
+            (r.dir.clone(), r.file_name.clone())
+        };
+        let final_name = free_final_name(&dir, &name);
+        std::fs::rename(&part, dir.join(&final_name)).map_err(|e| DlError::Fatal(format!("could not rename: {e}")))?;
+        let mut r = d.rec.lock();
+        r.file_name = final_name;
+        r.status = Status::Completed;
+        r.finished_at = Some(util::now_ms());
+        r.error = None;
+        Ok(())
+    }
+
+    /// First run: probe, pick the folder and name, check free space and preallocate the whole file.
+    async fn prepare(&self, d: &Arc<Download>) -> Result<(), DlError> {
+        let url = d.rec.lock().url.clone();
+        let p = engine::probe(&self.client, &url).await?;
+        let (mut dir, auto_sort, custom_name, name, connections) = {
+            let r = d.rec.lock();
+            (r.dir.clone(), r.auto_sort, r.custom_name, r.file_name.clone(), r.connections)
+        };
+        let name = if custom_name { name } else { p.file_name.clone() };
+        if auto_sort {
+            dir = dir.join(util::category_for(&name));
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| DlError::Fatal(format!("cannot create {}: {e}", dir.display())))?;
+        let taken: Vec<String> = self
+            .downloads
+            .lock()
+            .iter()
+            .filter(|x| !Arc::ptr_eq(x, d))
+            .filter_map(|x| {
+                let r = x.rec.lock();
+                (r.dir == dir && r.status != Status::Completed).then(|| r.file_name.clone())
+            })
+            .collect();
+        let name = util::unique_name(&dir, &name, &taken);
+
+        if let Some(size) = p.size {
+            let free = fs4::available_space(&dir).unwrap_or(u64::MAX);
+            if size > free {
+                return Err(DlError::Fatal(format!(
+                    "not enough disk space: needs {}, only {} free",
+                    util::human_bytes(size),
+                    util::human_bytes(free)
+                )));
+            }
+        }
+
+        let part = util::part_path(&dir, &name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part)
+            .map_err(|e| DlError::Fatal(format!("cannot create {}: {e}", part.display())))?;
+        if let Some(size) = p.size {
+            // Reserves the blocks up front so other apps can't eat the space mid-download.
+            if let Err(e) = fs4::FileExt::allocate(&file, size).and_then(|_| file.set_len(size)) {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                return Err(DlError::Fatal(format!("could not reserve {} on disk: {e}", util::human_bytes(size))));
+            }
+        }
+        drop(file);
+
+        *d.segments.lock() = engine::plan_segments(p.size, p.resumable, connections);
+        {
+            let mut r = d.rec.lock();
+            r.dir = dir;
+            r.file_name = name;
+            r.size = p.size;
+            r.resumable = p.resumable;
+            r.started = true;
+            r.etag = p.etag.clone();
+        }
+        self.save();
+        Ok(())
+    }
+
+    /// Snapshot positions first, then fsync, then write state: everything the state file
+    /// claims is on disk really is, so a crash can only cost a little re-download.
+    pub fn save(&self) {
+        let _guard = self.save_lock.lock();
+        let list = self.downloads.lock().clone();
+        let records: Vec<Record> = list
+            .iter()
+            .map(|d| {
+                let mut r = d.rec.lock().clone();
+                r.segments = d.seg_snapshot();
+                r
+            })
+            .collect();
+        for d in &list {
+            if let Some(f) = d.file.lock().clone() {
+                let _ = f.sync_data();
+            }
+        }
+        write_json(&self.data_dir.join("downloads.json"), &records);
+    }
+
+    fn save_settings(&self) {
+        write_json(&self.data_dir.join("settings.json"), &*self.settings.lock());
+    }
+}
+
+fn validate_url(url: &str) -> Result<String, String> {
+    let u = url::Url::parse(url.trim()).map_err(|_| "that doesn't look like a URL".to_string())?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(format!("{}:// links aren't supported yet", u.scheme()));
+    }
+    Ok(u.to_string())
+}
+
+/// A 64 KB window from the middle of the largest finished stretch of the file.
+fn sample_range(segs: &[[u64; 3]]) -> Option<(u64, u64)> {
+    let [start, end, pos] = *segs.iter().max_by_key(|[s, e, p]| (*p).min(*e).saturating_sub(*s))?;
+    let done = pos.min(end).saturating_sub(start);
+    if done == 0 {
+        return None;
+    }
+    let len = done.min(64 * 1024);
+    Some((start + (done - len) / 2, len))
+}
+
+fn pretty_dir(dir: &Path) -> String {
+    match dirs::home_dir().and_then(|h| dir.strip_prefix(&h).ok().map(Path::to_path_buf)) {
+        Some(rel) => format!("~/{}", rel.display()),
+        None => dir.display().to_string(),
+    }
+}
+
+fn free_final_name(dir: &Path, name: &str) -> String {
+    if !dir.join(name).exists() {
+        return name.to_string();
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    (1..).map(|i| format!("{stem} ({i}){ext}")).find(|n| !dir.join(n).exists()).unwrap()
+}
+
+fn nearest_existing(p: &Path) -> Option<&Path> {
+    p.ancestors().find(|a| a.exists())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) {
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(value) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn limiter_holds_rate() {
+        let lim = RateLimiter::new(1024 * 1024);
+        let token = CancellationToken::new();
+        let t = Instant::now();
+        for _ in 0..24 {
+            lim.acquire(128 * 1024, &token).await;
+        }
+        // 3 MB at 1 MB/s, minus the quarter-second burst allowance.
+        let secs = t.elapsed().as_secs_f64();
+        assert!((2.5..3.5).contains(&secs), "took {secs:.2}s");
+    }
+
+    #[test]
+    fn sample_comes_from_finished_bytes() {
+        assert_eq!(sample_range(&[[0, 100, 0]]), None);
+        let (off, len) = sample_range(&[[0, 1 << 20, 10], [1 << 20, 2 << 20, (1 << 20) + 500_000]]).unwrap();
+        assert_eq!(len, 64 * 1024);
+        assert!(off >= 1 << 20 && off + len <= (1 << 20) + 500_000);
+    }
+}

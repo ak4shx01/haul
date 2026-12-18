@@ -1,0 +1,14 @@
+body.pop { padding: 14px 16px 12px; gap: 10px; justify-content: center; }
+.pop .hd { display: flex; align-items: center; gap: 11px; border-radius: 9px; margin: -4px -6px; padding: 4px 6px; }
+.pop .hd:hover { background: var(--raised); }
+.pop .hd:hover b { text-decoration: underline; text-underline-offset: 2px; }
+body.pop.cancelling .bar, body.pop.cancelling .pct { opacity: .35; }
+.pop .t { flex: 1; min-width: 0; }
+.pop .t b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pop .t small { color: var(--muted); font-size: 12px; }
+.pop .pct { font-size: 20px; font-weight: 650; color: var(--c, var(--accent)); font-variant-numeric: tabular-nums; }
+.pop .bar.tall { height: 7px; margin: 0; }
+.pop .ft { display: flex; align-items: center; gap: 6px; }
+.pop .stats { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.pop .stats .err { color: var(--red); }
+.pop .ft button { padding: 4px 11px; font-size: 12px; }

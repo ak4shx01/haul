@@ -1,0 +1,55 @@
+# Haul
+
+A parallel download manager for macOS that **writes in place**: every connection writes straight
+into one preallocated file, so there is no merge step and no 2× disk space at peak.
+
+Most multi-connection downloaders save each connection to its own chunk file and concatenate them
+at the end. During that merge the chunks and the merged copy exist together, so a 20 GB download
+needs ~40 GB free. Haul needs 20 GB.
+
+## How it stays in place
+
+1. Probe with `Range: bytes=0-0` to learn the size and whether the server can resume.
+2. Check free space, then reserve the whole `.part` file up front (`F_PREALLOCATE` / `fallocate`),
+   so another app can't take the space mid-download.
+3. Each connection writes at its own offset with positioned writes (`pwrite`).
+4. When done, `rename` the `.part` to the final name: no copy, no extra space.
+
+Measured on a 1 GB download over 8 connections, sampling disk usage every 20 ms:
+
+| | |
+|---|---|
+| File size | 1024.0 MB |
+| Peak allocated in the folder | 1024.0 MB (1.000×) |
+| Files in the folder at any time | 1 |
+
+Run it yourself: `cargo test --manifest-path src-tauri/Cargo.toml --release peak_disk -- --ignored --nocapture`
+
+## Features
+
+- **Parallel connections with work stealing**: a connection that finishes takes half of the
+  largest remaining range, so no connection sits idle at the end.
+- **Crash-safe resume**: progress is saved every 2 s (positions snapshotted, file fsynced, then
+  state written), so a crash or force-quit continues where it left off.
+- **Server-friendly**: on 429/503 extra connections step aside and the last one honours `Retry-After`.
+- **Expired links**: a refused or expired link keeps the bytes on disk; paste a fresh URL (or a
+  mirror) and Haul checks it's the same file (size + ETag, or re-fetching a sample of downloaded
+  bytes) before continuing.
+- **Progress windows**: a small always-on-top window per download; downloads keep running with the
+  main window closed.
+- **One-click cancel with Undo**, checksum verification (md5/sha1/sha256/sha512), queue with
+  concurrency limit, speed limit, sort into folders by type, clipboard link detection,
+  13 themes.
+
+## Develop
+
+Requires Rust and Node.
+
+```sh
+npm install
+npm run dev     # run the app
+npm test        # engine tests: local range server with dropped connections, 429s, expired links
+npm run build   # .app and .dmg in src-tauri/target/release/bundle/
+```
+
+State lives in `~/Library/Application Support/dev.diy.haul/`.

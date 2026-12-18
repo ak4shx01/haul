@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Haul</title>
+  <script src="boot.js"></script>
+  <link rel="stylesheet" href="themes.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="top" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 3h3v8h4l-5.5 6-5.5-6h4z"/><rect x="5" y="19" width="14" height="2" rx="1"/></svg>
+      <span data-tauri-drag-region>Haul</span>
+    </div>
+    <form id="add-form" class="url">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-link"/></svg>
+      <input id="url" type="text" placeholder="Paste or drop a link…" autocomplete="off" spellcheck="false" />
+      <kbd>⌘V</kbd>
+    </form>
+    <div class="rate" data-tauri-drag-region>
+      <svg id="spark" class="spark" viewBox="0 0 80 28" preserveAspectRatio="none" aria-hidden="true">
+        <path id="spark-fill" class="fill" d="" /><path id="spark-line" class="line" d="" />
+      </svg>
+      <div class="v" data-tauri-drag-region><b id="total-speed">0 B/s</b><small id="total-sub">idle</small></div>
+    </div>
+    <button id="toggle-all" class="ghost">Pause all</button>
+    <button id="open-settings" class="icon" title="Settings (⌘,)" aria-label="Settings"><svg viewBox="0 0 24 24"><use href="#i-gear"/></svg></button>
+  </header>
+
+  <div class="body">
+    <aside class="side">
+      <nav id="status-nav">
+        <a data-f="all" class="on"><svg viewBox="0 0 24 24"><use href="#i-all"/></svg>All<span></span></a>
+        <a data-f="downloading"><svg viewBox="0 0 24 24"><use href="#i-down"/></svg>Downloading<span></span></a>
+        <a data-f="upnext"><svg viewBox="0 0 24 24"><use href="#i-clock"/></svg>Up next<span></span></a>
+        <a data-f="done"><svg viewBox="0 0 24 24"><use href="#i-check"/></svg>Done<span></span></a>
+        <a data-f="failed"><svg viewBox="0 0 24 24"><use href="#i-warn"/></svg>Failed<span></span></a>
+      </nav>
+      <h4 id="types-h" hidden>Types</h4>
+      <nav id="type-nav"></nav>
+      <div class="spacer"></div>
+      <div class="disk" id="disk" hidden>
+        <div class="disk-name" id="disk-name">Downloads</div>
+        <div class="bar"><i id="disk-fill"></i></div>
+        <div id="disk-text"></div>
+      </div>
+    </aside>
+
+    <section class="main">
+      <div class="th" id="th">
+        <div data-sort="name">Name</div>
+        <div data-sort="progress">Progress</div>
+        <div data-sort="size" class="r">Size</div>
+        <div data-sort="speed" class="r col-speed">Speed</div>
+        <div data-sort="conns" class="r col-conns">Conns</div>
+        <div data-sort="state">Status</div>
+      </div>
+      <div id="rows" class="rows" tabindex="0"></div>
+      <div id="empty" class="empty" hidden></div>
+      <footer class="foot" id="foot">
+        <div class="info" id="foot-info"></div>
+        <div class="acts" id="foot-acts"></div>
+      </footer>
+    </section>
+  </div>
+
+  <div id="menu" class="menu" hidden></div>
+
+  <dialog id="add-dialog">
+    <form method="dialog">
+      <h2>New download</h2>
+      <p id="probe-status" class="muted">Checking link…</p>
+      <div id="probe-body" hidden>
+        <div class="file">
+          <div class="cat" id="a-cat"></div>
+          <div class="file-main">
+            <input id="f-name" type="text" spellcheck="false" aria-label="File name" />
+            <small id="f-sub"></small>
+          </div>
+        </div>
+        <div class="space" id="f-space">
+          <div class="lbl"><span>Space on this drive</span><span id="f-space-lbl"></span></div>
+          <div class="bar tall"><i id="f-fit"></i><i id="f-short" class="short"></i></div>
+          <div class="lbl sub"><span id="f-space-l"></span><span id="f-space-r"></span></div>
+        </div>
+        <div id="f-space-warn" class="warn" hidden></div>
+        <div id="f-dup-warn" class="warn soft" hidden>This link is already in your list. Adding it again saves a second copy.</div>
+        <div class="field">
+          <label>Save to</label>
+          <div class="pathrow">
+            <div class="path"><svg viewBox="0 0 24 24"><use href="#i-folder"/></svg><span id="f-dir-text"></span></div>
+            <button type="button" id="f-pick" class="ghost">Choose…</button>
+          </div>
+        </div>
+        <details class="adv">
+          <summary>Advanced — connections, checksum</summary>
+          <label>Connections <output id="f-conn-out">8</output><input id="f-conn" type="range" min="1" max="32" value="8" /></label>
+          <label>Checksum <span class="muted">(optional)</span><input id="f-sum" type="text" placeholder="sha256:9f86d0…" spellcheck="false" /></label>
+        </details>
+      </div>
+      <div class="actions">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button id="f-start" class="primary" disabled>Start download</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="settings-dialog" class="wide">
+    <form method="dialog">
+      <h2>Settings</h2>
+      <div class="set-sec">Appearance</div>
+      <div id="theme-grid" class="theme-grid"></div>
+      <div class="set-sec">Downloads</div>
+      <div class="field">
+        <label>Default folder</label>
+        <div class="pathrow">
+          <div class="path"><svg viewBox="0 0 24 24"><use href="#i-folder"/></svg><span id="s-dir-text"></span></div>
+          <button type="button" id="s-pick" class="ghost">Choose…</button>
+        </div>
+      </div>
+      <div class="grid3">
+        <label>Downloads at once<input id="s-max" type="number" min="1" max="16" /></label>
+        <label>Connections per file<input id="s-conn" type="number" min="1" max="32" /></label>
+        <label>Speed limit
+          <div class="row"><input id="s-limit-on" type="checkbox" /><input id="s-limit" type="number" min="0.1" step="0.5" /><span class="unit">MB/s</span></div>
+        </label>
+      </div>
+      <label class="check"><input id="s-sort" type="checkbox" /> Sort into folders by type (Video, Archives, Documents…)</label>
+      <label class="check"><input id="s-clip" type="checkbox" /> Offer to download links I copy</label>
+      <div class="set-sec">While downloading</div>
+      <label class="check"><input id="s-popup" type="checkbox" /> Show a small progress window for each download</label>
+      <label class="check sub"><input id="s-popup-pause" type="checkbox" /> Closing a progress window pauses its download</label>
+      <label class="sub-field">Where progress windows appear
+        <div class="pos-grid" id="s-pos">
+          <button type="button" data-pos="top-left">Top left</button>
+          <button type="button" data-pos="top-right">Top right</button>
+          <button type="button" data-pos="center">Center</button>
+          <button type="button" data-pos="bottom-left">Bottom left</button>
+          <button type="button" data-pos="bottom-right">Bottom right</button>
+          <button type="button" data-pos="remember">Where I last moved it</button>
+        </div>
+      </label>
+      <label class="check"><input id="s-notify" type="checkbox" /> Notify me when a download finishes or fails</label>
+      <p class="muted hint">Closing the main window doesn't stop downloads. Click Haul in the Dock to bring it back, or quit with ⌘Q.</p>
+      <div class="actions">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button id="s-save" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="refresh-dialog">
+    <form method="dialog">
+      <h2 id="rf-title">Paste a fresh link</h2>
+      <p class="muted" id="rf-body"></p>
+      <input id="rf-url" type="text" spellcheck="false" placeholder="https://…" />
+      <p id="rf-err" class="warn" hidden></p>
+      <div class="actions">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button id="rf-go" class="primary">Continue download</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toasts"></div>
+
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7 1.4 1.4L15 4.9a3 3 0 0 1 4.2 4.2l-3 3a3 3 0 0 1-4.5-.3zm4-2a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7-1.4-1.4L9 19.1a3 3 0 0 1-4.2-4.2l3-3a3 3 0 0 1 4.5.3z"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zm8.4 4.6-.1-2.2 2-1.6-2-3.4-2.4.9a8 8 0 0 0-1.9-1.1L15.6 3h-4l-.4 2.6a8 8 0 0 0-1.9 1.1L6.9 5.8l-2 3.4 2 1.6-.1 1.2.1 1-2 1.6 2 3.4 2.4-.9a8 8 0 0 0 1.9 1.1l.4 2.6h4l.4-2.6a8 8 0 0 0 1.9-1.1l2.4.9 2-3.4z"/></symbol>
+    <symbol id="i-all" viewBox="0 0 24 24"><path d="M4 5h16v2H4zm0 6h16v2H4zm0 6h16v2H4z"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M11 4h2v9l3.5-3.5 1.4 1.4-5.9 5.9-5.9-5.9 1.4-1.4L11 13zM5 18h14v2H5z"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zm-1 4v6l5 3 1-1.7-4-2.3V7z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm-1.2 13.6 6.4-6.4-1.4-1.4-5 5-2.4-2.4-1.4 1.4z"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3 2 20h20zm-1 6h2v6h-2zm0 7.5h2v2h-2z"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2h8.4A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></symbol>
+    <symbol id="c-Video" viewBox="0 0 24 24"><path d="M4 6h11a1 1 0 0 1 1 1v3l4-2.5v9L16 14v3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z"/></symbol>
+    <symbol id="c-Audio" viewBox="0 0 24 24"><path d="M9 17.5a2.5 2.5 0 1 1-2-2.45V5l12-2v11.5a2.5 2.5 0 1 1-2-2.45V6.4L9 7.8z"/></symbol>
+    <symbol id="c-Archives" viewBox="0 0 24 24"><path d="M3 4h18v4H3zm1 5h16v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1zm5 3v2h6v-2z"/></symbol>
+    <symbol id="c-Documents" viewBox="0 0 24 24"><path d="M6 2h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm7 1.5V8h4.5zM8 12v2h8v-2zm0 4v2h8v-2z"/></symbol>
+    <symbol id="c-Images" viewBox="0 0 24 24"><path d="M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 13h14l-4.5-6-3.5 4.5L8.5 12zM8 7a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></symbol>
+    <symbol id="c-Programs" viewBox="0 0 24 24"><path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zm0 5v11h14V8z"/></symbol>
+    <symbol id="c-Disk" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></symbol>
+    <symbol id="c-Other" viewBox="0 0 24 24"><path d="M6 2h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm7 1.5V8h4.5z"/></symbol>
+  </svg>
+  <script src="app.js"></script>
+</body>
+</html>
