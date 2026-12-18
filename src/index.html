@@ -29,8 +29,26 @@
     <button id="open-settings" class="icon" title="Settings (⌘,)" aria-label="Settings"><svg viewBox="0 0 24 24"><use href="#i-gear"/></svg></button>
   </header>
 
+  <header class="toolbar" data-tauri-drag-region>
+    <button class="tool new" id="t-new" title="Add a link (⌘N)"><svg viewBox="0 0 24 24"><use href="#i-plus"/></svg>New URL</button>
+    <span class="tsep"></span>
+    <button class="tool" id="t-resume"><svg viewBox="0 0 24 24"><use href="#i-play"/></svg>Resume</button>
+    <button class="tool" id="t-pause"><svg viewBox="0 0 24 24"><use href="#i-pause"/></svg>Pause</button>
+    <button class="tool" id="t-delete"><svg viewBox="0 0 24 24"><use href="#i-trash"/></svg>Delete</button>
+    <span class="tsep"></span>
+    <button class="tool" id="t-settings" title="Settings (⌘,)"><svg viewBox="0 0 24 24"><use href="#i-sliders"/></svg>Settings</button>
+    <span class="tspace" data-tauri-drag-region></span>
+    <input id="t-search" type="search" placeholder="Search downloads" spellcheck="false" autocomplete="off" />
+    <button class="tool" id="t-quit"><svg viewBox="0 0 24 24"><use href="#i-power"/></svg>Quit</button>
+  </header>
+
   <div class="body">
     <aside class="side">
+      <nav id="classic-nav">
+        <a data-f="all" class="on"><svg viewBox="0 0 24 24"><use href="#i-all"/></svg>All Downloads<span></span></a>
+        <a data-f="incomplete"><svg viewBox="0 0 24 24"><use href="#i-half"/></svg>Incomplete<span></span></a>
+        <a data-f="done"><svg viewBox="0 0 24 24"><use href="#i-check"/></svg>Complete<span></span></a>
+      </nav>
       <nav id="status-nav">
         <a data-f="all" class="on"><svg viewBox="0 0 24 24"><use href="#i-all"/></svg>All<span></span></a>
         <a data-f="downloading"><svg viewBox="0 0 24 24"><use href="#i-down"/></svg>Downloading<span></span></a>
@@ -49,6 +67,14 @@
     </aside>
 
     <section class="main">
+      <div class="th thc" id="thc">
+        <div data-sort="name">File Name</div>
+        <div data-sort="size" class="r">Size</div>
+        <div data-sort="progress">Progress</div>
+        <div data-sort="speed" class="r">Speed</div>
+        <div data-sort="eta" class="r">Time Left</div>
+        <div data-sort="added" class="r">Added</div>
+      </div>
       <div class="th" id="th">
         <div data-sort="name">Name</div>
         <div data-sort="progress">Progress</div>
@@ -59,6 +85,7 @@
       </div>
       <div id="rows" class="rows" tabindex="0"></div>
       <div id="empty" class="empty" hidden></div>
+      <footer class="statusbar" id="statusbar"><span id="sb-count"></span><span id="sb-speed"></span><span class="sb-free" id="sb-free"></span></footer>
       <footer class="foot" id="foot">
         <div class="info" id="foot-info"></div>
         <div class="acts" id="foot-acts"></div>
@@ -115,6 +142,9 @@
     <form method="dialog">
       <h2>Settings</h2>
       <div class="set-sec">Appearance</div>
+      <label class="inline">Layout
+        <select id="s-layout"><option value="classic">Classic: toolbar, a window per download</option><option value="modern">Modern: compact, one window</option></select>
+      </label>
       <div id="theme-grid" class="theme-grid"></div>
       <div class="set-sec">Downloads</div>
       <div class="field">
@@ -152,6 +182,7 @@
         </div>
       </label>
       <label class="check"><input id="s-notify" type="checkbox" /> Notify me when a download finishes or fails</label>
+      <label class="check" id="s-done-dlg-row"><input id="s-done-dlg" type="checkbox" /> Show a dialog with Open and Open Folder when a download finishes</label>
       <div class="set-sec">Schedule</div>
       <label class="check"><input id="s-sched" type="checkbox" /> Only download between
         <input id="s-sched-start" class="time" type="time" /> and <input id="s-sched-stop" class="time" type="time" /></label>
@@ -167,7 +198,7 @@
       <div class="set-sec">Menu bar</div>
       <label class="check"><input id="s-login" type="checkbox" /> Open Haul at login</label>
       <label class="check"><input id="s-menubar" type="checkbox" /> Show Haul in the menu bar</label>
-      <label class="check sub"><input id="s-menubar-speed" type="checkbox" /> Show download speed next to it</label>
+      <label class="check sub"><input id="s-menubar-speed" type="checkbox" /> Show a green dot on it while downloading</label>
       <p class="muted hint">Closing the main window doesn't stop downloads. Click Haul in the menu bar to bring it back. With the menu bar icon off, Haul shows in the Dock instead.</p>
       <div class="actions">
         <button value="cancel" class="ghost">Cancel</button>
@@ -185,6 +216,35 @@
       <div class="actions">
         <button value="cancel" class="ghost">Cancel</button>
         <button id="rf-go" class="primary">Continue download</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="newurl-dialog">
+    <form method="dialog">
+      <h2>New URL</h2>
+      <input id="nu-url" type="text" spellcheck="false" autocomplete="off" placeholder="https://…" />
+      <div class="actions">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button id="nu-go" class="primary">Continue</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="close-dialog">
+    <form method="dialog">
+      <div class="hint-row">
+        <div class="hint-ic"><svg viewBox="0 0 36 36"><path d="M10 7 H16.6 V31.5 L4 18 H10 Z"/><path d="M19.4 4 H26 V18 H32 L19.4 31.5 Z"/></svg></div>
+        <div>
+          <h2>Haul keeps running in the menu bar</h2>
+          <p class="muted">Downloads continue with the window closed. Click the Haul icon in the menu bar to bring it back, or quit completely.</p>
+        </div>
+      </div>
+      <div class="actions">
+        <label class="check"><input id="ch-remember" type="checkbox" checked /> Don't ask again</label>
+        <span class="spacer"></span>
+        <button value="quit" class="ghost">Quit Haul</button>
+        <button value="keep" class="primary" autofocus>Keep in menu bar</button>
       </div>
     </form>
   </dialog>
@@ -252,6 +312,13 @@
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7 1.4 1.4L15 4.9a3 3 0 0 1 4.2 4.2l-3 3a3 3 0 0 1-4.5-.3zm4-2a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7-1.4-1.4L9 19.1a3 3 0 0 1-4.2-4.2l3-3a3 3 0 0 1 4.5.3z"/></symbol>
     <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zm8.4 4.6-.1-2.2 2-1.6-2-3.4-2.4.9a8 8 0 0 0-1.9-1.1L15.6 3h-4l-.4 2.6a8 8 0 0 0-1.9 1.1L6.9 5.8l-2 3.4 2 1.6-.1 1.2.1 1-2 1.6 2 3.4 2.4-.9a8 8 0 0 0 1.9 1.1l.4 2.6h4l.4-2.6a8 8 0 0 0 1.9-1.1l2.4.9 2-3.4z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M11 4h2v7h7v2h-7v7h-2v-7H4v-2h7z"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12.5-7.5z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M6 4h4.5v16H6zm7.5 0H18v16h-4.5z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M9 3h6l1 2h4v2H4V5h4zm-3 6h12l-1 12H7z"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 6h10v2H3zm14 0h4v2h-4zm-3-2h2v6h-2zM3 16h4v2H3zm8 0h10v2H11zm-3-2h2v6H8z"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M11 3h2v10h-2zM6.3 6.3l1.4 1.4A6 6 0 1 0 16.3 7.7l1.4-1.4A8 8 0 1 1 6.3 6.3z"/></symbol>
+    <symbol id="i-half" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 2a8 8 0 0 0 0 16z"/></symbol>
     <symbol id="i-all" viewBox="0 0 24 24"><path d="M4 5h16v2H4zm0 6h16v2H4zm0 6h16v2H4z"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="M11 4h2v9l3.5-3.5 1.4 1.4-5.9 5.9-5.9-5.9 1.4-1.4L11 13zM5 18h14v2H5z"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zm-1 4v6l5 3 1-1.7-4-2.3V7z"/></symbol>

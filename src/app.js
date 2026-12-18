@@ -99,6 +99,8 @@ let filter = "all";
 let sort = JSON.parse(localStorage.getItem("haul-sort") || '{"key":"state","dir":"asc"}');
 let selected = new Set();
 let anchor = null;
+let layout = document.documentElement.classList.contains("classic") ? "classic" : "modern";
+let search = "";
 const rowEls = new Map();
 const speedHistory = [];
 
@@ -110,8 +112,11 @@ const FILTERS = {
   upnext: (d) => d.status === "queued" || d.status === "paused",
   done: (d) => d.status === "completed",
   failed: (d) => d.status === "failed",
+  incomplete: (d) => d.status !== "completed",
 };
-const matches = (d) => (filter.startsWith("type:") ? categoryOf(d.file_name) === filter.slice(5) : FILTERS[filter](d));
+const matches = (d) =>
+  (filter.startsWith("type:") ? categoryOf(d.file_name) === filter.slice(5) : (FILTERS[filter] || FILTERS.all)(d)) &&
+  (!search || d.file_name.toLowerCase().includes(search));
 const frac = (d) => (d.status === "completed" ? 1 : d.size ? d.downloaded / d.size : 0);
 
 const SORTERS = {
@@ -120,6 +125,8 @@ const SORTERS = {
   size: (a, b) => (a.size || 0) - (b.size || 0),
   speed: (a, b) => a.speed - b.speed,
   conns: (a, b) => a.active_connections - b.active_connections,
+  eta: (a, b) => (a.eta ?? Infinity) - (b.eta ?? Infinity),
+  added: (a, b) => a.added_at - b.added_at,
   // Queued items keep queue order (what runs next); the rest show newest first.
   state: (a, b) => STATE_RANK[a.status] - STATE_RANK[b.status] || (STATE_RANK[a.status] === 2 ? a.order - b.order : b.added_at - a.added_at),
 };
@@ -179,11 +186,59 @@ function createRow(id) {
   const el = document.createElement("div");
   el.className = "tr";
   el.dataset.id = id;
-  el.innerHTML = `<div class="n"></div><div class="p"></div><div class="c r size"></div><div class="c r col-speed"></div><div class="c r col-conns"></div><div class="s"></div>`;
+  el.innerHTML = layout === "classic"
+    ? `<div class="n"></div><div class="c r size"></div><div class="p"></div><div class="c r"></div><div class="c r"></div><div class="c r"></div>`
+    : `<div class="n"></div><div class="p"></div><div class="c r size"></div><div class="c r col-speed"></div><div class="c r col-conns"></div><div class="s"></div>`;
   return el;
 }
 
+function addedText(ms) {
+  const d = new Date(ms), now = new Date();
+  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86400000);
+  if (diff === 0) return `Today ${hm}`;
+  if (diff === 1) return "Yesterday";
+  return d.toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+/** Classic progress column: a bar while there's progress to show, otherwise the outcome in words. */
+function classicProgress(d) {
+  if (d.status === "completed") return d.file_missing
+    ? `<span class="ctxt err">Missing ·<a class="lnk" data-act="redownload">Download again</a></span>`
+    : `<span class="ctxt ok">Complete</span>`;
+  if (d.status === "failed") return `<span class="ctxt err" title="${esc(d.error || "")}">${esc(statusText(d))}</span>`;
+  if (d.status === "cancelled") return d.pending === "cancel"
+    ? `<span class="ctxt mut">Cancelled ·<a class="lnk" data-act="undo">Undo</a></span>`
+    : `<span class="ctxt mut">Cancelled</span>`;
+  return barHTML(d) + "<em></em>";
+}
+
+function updateClassicRow(el, d) {
+  el.className = `tr c6 st-${d.status}${selected.has(d.id) ? " sel" : ""}`;
+  const nameHTML = `${icon("c-" + categoryOf(d.file_name))}<b title="${esc(d.file_name)}">${esc(d.file_name)}</b>`;
+  if (el.children[0].dataset.v !== nameHTML) { el.children[0].innerHTML = nameHTML; el.children[0].dataset.v = nameHTML; }
+  el.children[1].textContent = d.size != null ? bytes(d.size) : d.downloaded ? bytes(d.downloaded) : "—";
+  const p = el.children[2];
+  const sig = `${d.status}|${d.segments.length}|${d.file_missing}|${d.pending}|${d.status === "failed" ? statusText(d) : ""}`;
+  if (p.dataset.sig !== sig) { p.innerHTML = classicProgress(d); p.dataset.sig = sig; }
+  else if (p.querySelector(".bar")) {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = barHTML(d);
+    p.firstChild.replaceWith(tmp.firstChild);
+  }
+  const em = p.querySelector("em");
+  if (em) em.textContent = d.size ? `${Math.floor(frac(d) * 100)}%` : "";
+  const live = d.status === "downloading" && d.started;
+  const sp = el.children[3];
+  sp.textContent = live ? speed(d.speed) : ["queued", "paused", "verifying", "downloading"].includes(d.status) ? statusText(d) : "";
+  sp.title = d.last_error || "";
+  el.children[4].textContent = live && d.eta != null ? duration(d.eta) : live ? "—" : "";
+  el.children[5].textContent = addedText(d.added_at);
+}
+
 function updateRow(el, d) {
+  if (layout === "classic") return updateClassicRow(el, d);
   el.className = `tr st-${d.status}${d.status === "completed" ? " dim" : ""}${selected.has(d.id) ? " sel" : ""}`;
   const cat = categoryOf(d.file_name);
   const nameHTML = `${icon("c-" + cat)}<b title="${esc(d.file_name)}">${esc(d.file_name)}</b>`;
@@ -228,25 +283,55 @@ function render() {
   empty.hidden = list.length > 0;
   empty.innerHTML = items.length
     ? `<p class="big">Nothing here</p><p>No downloads match this filter.</p>`
-    : `<p class="big">Nothing downloading</p><p>Paste a link above, press <kbd>⌘V</kbd> anywhere, or drop a link onto this window.</p>`;
+    : `<p class="big">Nothing downloading</p><p>${layout === "classic" ? "Click New URL" : "Paste a link above"}, press <kbd>⌘V</kbd> anywhere, or drop a link onto this window.</p>`;
 
   renderSidebar();
   renderHeader();
   renderFooter();
   renderSortMarks();
+  if (layout === "classic") { renderToolbar(); renderStatusbar(); }
+}
+
+function renderToolbar() {
+  const list = sel();
+  $("#t-resume").disabled = !list.some((d) => ["paused", "failed", "cancelled"].includes(d.status) && d.pending !== "cancel");
+  $("#t-pause").disabled = !list.some((d) => ["downloading", "queued", "verifying"].includes(d.status));
+  $("#t-delete").disabled = list.length === 0;
+}
+
+let diskFree = null;
+function renderStatusbar() {
+  const active = items.filter((d) => d.status === "downloading");
+  const total = active.reduce((s, d) => s + d.speed, 0);
+  $("#sb-count").textContent = `${items.length} download${items.length === 1 ? "" : "s"}`;
+  $("#sb-speed").textContent = active.length ? `${active.length} downloading · ${speed(total)}` : "";
+  $("#sb-free").textContent = diskFree ? `${bytes(diskFree.free)} free` : "";
+  $("#sb-free").classList.toggle("low", !!diskFree && diskFree.free / diskFree.total < 0.08);
+}
+
+function setLayout(l) {
+  if (l === layout) return;
+  layout = l;
+  localStorage.setItem("haul-layout", l);
+  document.documentElement.classList.toggle("classic", l === "classic");
+  for (const el of rowEls.values()) el.remove();
+  rowEls.clear();
+  if (l === "modern" && ["incomplete"].includes(filter)) filter = "all";
+  render();
 }
 
 function renderSidebar() {
-  for (const a of document.querySelectorAll("#status-nav a")) {
+  for (const a of document.querySelectorAll("#status-nav a, #classic-nav a")) {
     const n = items.filter(FILTERS[a.dataset.f]).length;
     a.querySelector("span").textContent = n || "";
     a.classList.toggle("on", filter === a.dataset.f);
   }
   const counts = {};
   for (const d of items) { const c = categoryOf(d.file_name); counts[c] = (counts[c] || 0) + 1; }
-  const order = ["Video", "Audio", "Archives", "Documents", "Programs", "Images", "Disk", "Other"].filter((c) => counts[c]);
+  const order = ["Video", "Audio", "Archives", "Documents", "Programs", "Images", "Disk", "Other"].filter((c) => counts[c] || layout === "classic");
   $("#types-h").hidden = order.length === 0;
-  const html = order.map((c) => `<a data-f="type:${c}" class="${filter === "type:" + c ? "on" : ""}">${icon("c-" + c)}${TYPE_LABEL[c] || c}<span>${counts[c]}</span></a>`).join("");
+  $("#types-h").textContent = layout === "classic" ? "Categories" : "Types";
+  const html = order.map((c) => `<a data-f="type:${c}" class="${filter === "type:" + c ? "on" : ""}">${icon("c-" + c)}${TYPE_LABEL[c] || c}<span>${counts[c] || ""}</span></a>`).join("");
   const nav = $("#type-nav");
   if (nav.dataset.v !== html) { nav.innerHTML = html; nav.dataset.v = html; }
 }
@@ -277,7 +362,7 @@ function drawSpark() {
 }
 
 function renderSortMarks() {
-  for (const th of document.querySelectorAll("#th [data-sort]")) {
+  for (const th of document.querySelectorAll("#th [data-sort], #thc [data-sort]")) {
     if (th.dataset.sort === sort.key && sort.key !== "state") th.dataset.dir = sort.dir;
     else delete th.dataset.dir;
   }
@@ -442,6 +527,8 @@ window.addEventListener("blur", hideMenu);
 
 document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.key === ",") { e.preventDefault(); openSettings(); return; }
+  if (e.metaKey && e.key === "n" && !document.querySelector("dialog[open]")) { e.preventDefault(); openNewUrl(); return; }
+  if (e.metaKey && e.key === "f" && layout === "classic") { e.preventDefault(); $("#t-search").focus(); return; }
   if (document.querySelector("dialog[open]") || e.target.closest("input")) return;
   if (e.key === "Escape") { hideMenu(); selected.clear(); render(); return; }
   const ids = visible().map((d) => d.id);
@@ -482,14 +569,40 @@ document.querySelector(".side").addEventListener("click", (e) => {
   filter = a.dataset.f;
   render();
 });
-$("#th").addEventListener("click", (e) => {
+const sortClick = (e) => {
   const k = e.target.closest("[data-sort]")?.dataset.sort;
   if (!k) return;
   if (sort.key === k && k !== "state") sort.dir = sort.dir === "asc" ? "desc" : "asc";
   else sort = { key: k, dir: k === "name" || k === "state" ? "asc" : "desc" };
   localStorage.setItem("haul-sort", JSON.stringify(sort));
   render();
+};
+$("#th").addEventListener("click", sortClick);
+$("#thc").addEventListener("click", sortClick);
+
+/* ---------- classic toolbar ---------- */
+
+function openNewUrl() {
+  const dlg = $("#newurl-dialog");
+  $("#nu-url").value = "";
+  navigator.clipboard.readText().then((t) => { if (isUrl(t) && !$("#nu-url").value) { $("#nu-url").value = t.trim(); $("#nu-url").select(); } }).catch(() => {});
+  dlg.showModal();
+  $("#nu-url").focus();
+}
+$("#nu-go").addEventListener("click", (e) => {
+  e.preventDefault();
+  const url = $("#nu-url").value.trim();
+  if (!isUrl(url)) { toast("That doesn't look like an http(s) link.", { error: true }); return; }
+  $("#newurl-dialog").close();
+  openAdd(url);
 });
+$("#t-new").addEventListener("click", openNewUrl);
+$("#t-resume").addEventListener("click", () => sel().forEach((d) => call("resume", { id: d.id })));
+$("#t-pause").addEventListener("click", () => sel().forEach((d) => call("pause", { id: d.id })));
+$("#t-delete").addEventListener("click", () => { const l = sel(); if (l.length) removeWithUndo(l); });
+$("#t-settings").addEventListener("click", () => openSettings());
+$("#t-quit").addEventListener("click", () => call("request_quit_cmd"));
+$("#t-search").addEventListener("input", (e) => { search = e.target.value.trim().toLowerCase(); render(); });
 $("#toggle-all").addEventListener("click", () => call($("#toggle-all").textContent === "Pause all" ? "pause_all" : "resume_all"));
 
 /* ---------- disk meter ---------- */
@@ -503,6 +616,8 @@ async function refreshDisk() {
     $("#disk-fill").style.width = `${((info.total - info.free) / info.total) * 100}%`;
     $("#disk-text").textContent = `${bytes(info.free)} free of ${bytes(info.total)}`;
     $("#disk").classList.toggle("low", info.free / info.total < 0.08);
+    diskFree = info;
+    if (layout === "classic") renderStatusbar();
   } catch {}
 }
 
@@ -827,8 +942,11 @@ async function openSettings() {
   $("#s-done").value = s.when_done;
   $("#s-menubar").checked = s.menu_bar;
   $("#s-login").checked = s.open_at_login;
+  $("#s-layout").value = s.layout || "classic";
+  $("#s-done-dlg").checked = s.completion_dialog;
+  $("#s-done-dlg-row").hidden = $("#s-layout").value !== "classic";
   $("#s-ua").value = s.user_agent;
-  $("#s-menubar-speed").checked = s.menu_bar_speed;
+  $("#s-menubar-speed").checked = s.menu_bar_dot;
   $("#s-menubar-speed").disabled = !s.menu_bar;
   const dlg = $("#settings-dialog");
   dlg.onclose = () => { if (dlg.returnValue !== "saved") { themeChoice = savedTheme; applyTheme(themeChoice); } };
@@ -845,6 +963,7 @@ $("#s-popup").addEventListener("change", (e) => {
 $("#s-limit-on").addEventListener("change", (e) => ($("#s-limit").disabled = !e.target.checked));
 $("#s-ua-reset").addEventListener("click", () => ($("#s-ua").value = ""));
 $("#s-menubar").addEventListener("change", (e) => ($("#s-menubar-speed").disabled = !e.target.checked));
+$("#s-layout").addEventListener("change", (e) => ($("#s-done-dlg-row").hidden = e.target.value !== "classic"));
 $("#s-pick").addEventListener("click", async () => {
   const dir = await dialogApi.open({ directory: true, defaultPath: settingsDir || undefined });
   if (dir) { settingsDir = dir; $("#s-dir-text").textContent = prettyPath(dir); }
@@ -873,12 +992,15 @@ $("#s-save").addEventListener("click", async (e) => {
       schedule_stop: $("#s-sched-stop").value || "07:00",
       when_done: $("#s-done").value,
       menu_bar: $("#s-menubar").checked,
-      menu_bar_speed: $("#s-menubar-speed").checked,
+      menu_bar_dot: $("#s-menubar-speed").checked,
       open_at_login: $("#s-login").checked,
+      layout: $("#s-layout").value,
+      completion_dialog: $("#s-done-dlg").checked,
       user_agent: $("#s-ua").value.trim(),
     },
   });
   scheduleStart = $("#s-sched-start").value || "01:00";
+  setLayout($("#s-layout").value);
   localStorage.setItem("haul-theme", themeChoice);
   savedTheme = themeChoice;
   $("#settings-dialog").returnValue = "saved";
@@ -936,6 +1058,17 @@ listen("confirm-quit", (ev) => {
   dlg.showModal();
 });
 
+listen("close-hint", () => {
+  const dlg = $("#close-dialog");
+  if (dlg.open) return;
+  dlg.returnValue = "";
+  dlg.onclose = () => {
+    if (dlg.returnValue === "quit") call("request_quit_cmd");
+    else call("close_hint_answer", { remember: $("#ch-remember").checked });
+  };
+  dlg.showModal();
+});
+
 listen("open-settings", () => { if (!$("#settings-dialog").open) openSettings(); });
 
 let doneToast = null;
@@ -975,6 +1108,7 @@ listen("downloads", (ev) => {
     HOME = m ? m[1] : "";
     themeChoice = savedTheme = s.theme || "system";
     scheduleStart = s.schedule_start || "01:00";
+    setLayout(s.layout || "classic");
     localStorage.setItem("haul-theme", themeChoice);
     applyTheme(themeChoice);
   } catch {}

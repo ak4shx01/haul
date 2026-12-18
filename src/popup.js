@@ -42,7 +42,7 @@ function render(d) {
   current = d;
   const cancelling = d.status === "cancelled" && d.pending === "cancel";
   document.body.className = `pop st-${d.status}${cancelling ? " cancelling" : ""}`;
-  if (document.title !== d.file_name) {
+  if (!classic() && document.title !== d.file_name) {
     document.title = d.file_name;
     window.__TAURI__.window.getCurrentWindow().setTitle(d.file_name).catch(() => {});
   }
@@ -75,7 +75,119 @@ function render(d) {
   $("#toggle").className = d.status === "paused" ? "primary" : "ghost";
   $("#cancel").textContent = cancelling ? "Undo" : "Cancel";
   $("#cancel").className = cancelling ? "primary" : "ghost";
+  if (classic()) d.status === "completed" ? renderDone(d) : renderClassic(d, cancelling);
 }
+
+const classic = () => document.documentElement.classList.contains("classic");
+const tilde = (p) => String(p || "").replace(/^\/(Users|home)\/[^/]+/, "~");
+const win = () => window.__TAURI__.window.getCurrentWindow();
+let shownDone = false;
+let optsLoadedFor = null;
+
+/** One block per connection range, sized by its share of the file and filled as it's written. */
+function segsHTML(d) {
+  if (!d.size || !d.segments.length) return '<div style="flex:1"><i style="width:0"></i></div>';
+  return [...d.segments]
+    .sort((a, b) => a[0] - b[0])
+    .map(([s, e, p]) => {
+      const len = Math.max(1, e - s);
+      const done = Math.min(100, ((Math.min(p, e) - s) / len) * 100);
+      const live = d.status === "downloading" && p < e;
+      return `<div class="${live ? "live" : ""}" style="flex:${len}"><i style="width:${done}%"></i></div>`;
+    })
+    .join("");
+}
+
+function statusLine(d, cancelling) {
+  if (cancelling) return `Cancelled · partial file deleted in ${d.undo_secs_left ?? 10}s`;
+  if (d.status === "paused") return "Paused";
+  if (d.status === "queued") return d.scheduled ? "Waiting for the schedule" : "Waiting for a free slot";
+  if (d.status === "verifying") return "Verifying checksum…";
+  if (d.status === "failed") return `<span class="err">${d.needs_login ? "Needs sign-in" : (d.error || "Failed").split(" — ")[0]}</span>`;
+  if (!d.started) return "Connecting…";
+  if (d.retrying > 0 && d.retrying >= d.active_connections) return `<span class="err">Reconnecting…</span>`;
+  return d.resumable ? `Downloading · ${d.active_connections} connection${d.active_connections === 1 ? "" : "s"}` : "Downloading · 1 connection";
+}
+
+function renderClassic(d, cancelling) {
+  const pct = d.size ? Math.floor((d.downloaded / d.size) * 100) : null;
+  const title = pct != null && d.status !== "completed" ? `${pct}% · ${d.file_name}` : d.file_name;
+  if (document.title !== title) { document.title = title; win().setTitle(title).catch(() => {}); }
+  $("#k-link").textContent = d.url;
+  $("#k-link").title = d.url;
+  $("#k-status").innerHTML = statusLine(d, cancelling);
+  $("#k-size").textContent = d.size != null ? bytes(d.size) : "unknown";
+  $("#k-done").textContent = pct != null ? `${bytes(d.downloaded)} (${pct}%)` : bytes(d.downloaded);
+  const live = d.status === "downloading" && d.started;
+  $("#k-speed").textContent = live ? `${bytes(d.speed)}/s` : "—";
+  $("#k-eta").textContent = live && d.eta != null ? duration(d.eta) : "—";
+  $("#k-dir").textContent = tilde(d.dir);
+  $("#k-dir").title = d.dir;
+  $("#segs").innerHTML = segsHTML(d);
+  $("#segs").classList.toggle("indeterminate", !d.size && d.status === "downloading");
+  $("#c-toggle").hidden = cancelling || d.status === "verifying";
+  $("#c-toggle").textContent = ["paused", "failed"].includes(d.status) ? "Resume" : "Pause";
+  $("#c-cancel").textContent = cancelling ? "Undo" : "Cancel";
+  $("#c-reveal").disabled = !d.started;
+  if (optsLoadedFor !== d.id) {
+    optsLoadedFor = d.id;
+    $("#o-conn").value = d.connections;
+    $("#o-conn").disabled = d.started && !d.resumable;
+    $("#o-limit-on").checked = d.speed_limit_kbps > 0;
+    $("#o-limit").value = d.speed_limit_kbps > 0 ? +(d.speed_limit_kbps / 1024).toFixed(1) : 2;
+    $("#o-limit").disabled = !d.speed_limit_kbps;
+    $("#o-done").checked = !d.quiet_done;
+  }
+}
+
+function renderDone(d) {
+  if (!shownDone) {
+    shownDone = true;
+    document.title = "Download Complete";
+    win().setTitle("Download Complete").catch(() => {});
+    const { LogicalSize } = window.__TAURI__.dpi;
+    win().setSize(new LogicalSize(480, 170)).catch(() => {});
+    $("#d-open").focus();
+  }
+  $("#d-cat").innerHTML = `<svg viewBox="0 0 24 24"><use href="#c-${categoryOf(d.file_name)}"/></svg>`;
+  $("#d-name").textContent = d.file_name;
+  const took = d.finished_at && d.added_at ? Math.max(1, Math.round((d.finished_at - d.added_at) / 1000)) : null;
+  const avg = took && d.size ? ` (avg ${bytes(Math.round(d.size / took))}/s)` : "";
+  $("#d-meta").textContent = `${bytes(d.size ?? d.downloaded)}${took ? ` · took ${duration(took)}${avg}` : ""}`;
+  $("#d-dir").textContent = `Saved to ${tilde(d.dir)}`;
+  $("#d-dir").title = d.dir;
+}
+
+for (const b of document.querySelectorAll(".tabs button")) {
+  b.addEventListener("click", () => {
+    for (const x of document.querySelectorAll(".tabs button")) x.classList.toggle("on", x === b);
+    $("#tab-dl").hidden = b.dataset.tab !== "dl";
+    $("#tab-opt").hidden = b.dataset.tab !== "opt";
+    if (b.dataset.tab === "opt") optsLoadedFor = null;
+    if (current) render(current);
+  });
+}
+$("#o-limit-on").addEventListener("change", (e) => ($("#o-limit").disabled = !e.target.checked));
+$("#o-apply").addEventListener("click", async () => {
+  const mbps = Math.max(0.1, Number($("#o-limit").value) || 0);
+  await invoke("set_download_limits", {
+    id,
+    connections: Math.min(32, Math.max(1, Math.round(Number($("#o-conn").value) || 1))),
+    speedLimitKbps: $("#o-limit-on").checked ? Math.round(mbps * 1024) : 0,
+  });
+  await invoke("set_quiet_done", { id, quiet: !$("#o-done").checked });
+  document.querySelector('.tabs button[data-tab="dl"]').click();
+});
+$("#c-toggle").addEventListener("click", () => current && invoke(["paused", "failed"].includes(current.status) ? "resume" : "pause", { id }));
+$("#c-cancel").addEventListener("click", () => current && invoke(current.status === "cancelled" ? "undo" : "cancel", { id }));
+$("#c-reveal").addEventListener("click", () => invoke("reveal", { id }));
+$("#d-open").addEventListener("click", () => { invoke("open_file", { id }); win().close(); });
+$("#d-folder").addEventListener("click", () => { invoke("reveal", { id }); win().close(); });
+$("#d-close").addEventListener("click", () => win().close());
+$("#d-never").addEventListener("change", async (e) => {
+  const s = await invoke("get_settings");
+  await invoke("set_settings", { settings: { ...s, completion_dialog: !e.target.checked } });
+});
 
 $("#toggle").addEventListener("click", () => {
   if (!current) return;

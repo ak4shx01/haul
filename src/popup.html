@@ -9,6 +9,37 @@
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body class="pop">
+  <div class="cl" id="cl">
+    <div class="tabs"><button type="button" data-tab="dl" class="on">Download</button><button type="button" data-tab="opt">Options</button></div>
+    <div class="tab" id="tab-dl">
+      <dl class="kv">
+        <dt>Link</dt><dd id="k-link" class="link"></dd>
+        <dt>Status</dt><dd id="k-status"></dd>
+        <dt>File size</dt><dd id="k-size"></dd>
+        <dt>Downloaded</dt><dd id="k-done"></dd>
+        <dt>Speed</dt><dd id="k-speed"></dd>
+        <dt>Time left</dt><dd id="k-eta"></dd>
+        <dt>Saved to</dt><dd id="k-dir"></dd>
+      </dl>
+      <div class="segs" id="segs"></div>
+      <div class="cap"><span>Each block is one connection, writing straight into the file</span><span>no merge step</span></div>
+      <div class="btns"><button type="button" id="c-reveal" class="ghost">Show in Finder</button><span class="grow"></span><button type="button" id="c-cancel" class="ghost">Cancel</button><button type="button" id="c-toggle" class="primary">Pause</button></div>
+    </div>
+    <div class="tab" id="tab-opt" hidden>
+      <div class="orow"><label for="o-conn">Connections</label><input id="o-conn" type="number" min="1" max="32" /></div>
+      <div class="orow"><label for="o-limit">Limit speed to</label><input id="o-limit-on" type="checkbox" /><input id="o-limit" type="number" min="0.1" step="0.5" /><span>MB/s</span></div>
+      <p class="onote" id="o-note">Applies right away and is kept when you pause and resume.</p>
+      <div class="orow"><label></label><input id="o-done" type="checkbox" /><span>Show completion dialog</span></div>
+      <div class="btns"><span class="grow"></span><button type="button" id="o-apply" class="primary">Apply</button></div>
+    </div>
+  </div>
+  <div class="done" id="done">
+    <div class="drow">
+      <div class="dic" id="d-cat"></div>
+      <div class="dt"><b id="d-name"></b><div id="d-meta"></div><div id="d-dir"></div></div>
+    </div>
+    <div class="btns"><label class="dchk"><input id="d-never" type="checkbox" /> Don't show again</label><span class="grow"></span><button type="button" id="d-close" class="ghost">Close</button><button type="button" id="d-folder" class="ghost">Open Folder</button><button type="button" id="d-open" class="primary">Open</button></div>
+  </div>
   <div class="hd" id="hd" title="Show in Haul">
     <div class="cat" id="cat"></div>
     <div class="t">

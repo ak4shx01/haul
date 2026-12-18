@@ -44,6 +44,8 @@ Run it yourself: `cargo test --manifest-path src-tauri/Cargo.toml --release peak
   window closed.
 - **Menu bar app**: no Dock icon; total speed next to the menu bar icon, active downloads,
   pause/resume all. ⌘Q asks first while something is downloading. Can open at login.
+- **Two layouts**: Classic (toolbar, a window per download showing each connection's block,
+  a completion dialog with Open / Open Folder) or Modern (one compact window). Settings → Appearance.
 - **Per-download limits**: change a download's connections or speed cap while it runs.
 - **Sign-in**: links behind a username/password prompt (HTTP Basic) ask once; "Remember" keeps
   it in the macOS Keychain.

@@ -213,6 +213,27 @@ fn sync_open_at_login(app: &tauri::AppHandle, on: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn request_quit_cmd(app: tauri::AppHandle) {
+    request_quit(&app);
+}
+
+/// Answer to "Haul keeps running in the menu bar": hide, and maybe never ask again.
+#[tauri::command]
+fn close_hint_answer(app: tauri::AppHandle, m: Mgr, remember: bool) {
+    if remember {
+        m.mark_close_hint_seen();
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+}
+
+#[tauri::command]
+fn set_quiet_done(m: Mgr, id: String, quiet: bool) -> Result<(), String> {
+    m.set_quiet_done(&id, quiet)
+}
+
+#[tauri::command]
 fn open_in_browser(app: tauri::AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -365,6 +386,9 @@ fn main() {
             sign_in,
             set_login,
             open_in_browser,
+            request_quit_cmd,
+            close_hint_answer,
+            set_quiet_done,
             set_download_limits
         ])
         .build(tauri::generate_context!())
@@ -374,7 +398,10 @@ fn main() {
                 if label == "main" {
                     // Downloads keep going with the window closed; the menu bar icon brings it back.
                     api.prevent_close();
-                    if let Some(w) = app.get_webview_window("main") {
+                    let hint = app.try_state::<Arc<Manager>>().is_some_and(|m| !m.close_hint_seen());
+                    if hint {
+                        let _ = app.emit_to("main", "close-hint", ());
+                    } else if let Some(w) = app.get_webview_window("main") {
                         let _ = w.hide();
                     }
                 } else if let Some(id) = label.strip_prefix("dl-") {

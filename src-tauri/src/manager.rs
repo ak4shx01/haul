@@ -91,6 +91,9 @@ pub struct Record {
     /// This download's own cap in KB/s, 0 = none.
     #[serde(default)]
     pub speed_limit_kbps: u64,
+    /// No completion dialog for this one.
+    #[serde(default)]
+    pub quiet_done: bool,
 }
 
 pub struct Download {
@@ -254,11 +257,19 @@ pub struct Settings {
     /// nothing, sleep, shutdown or quit, once every download has finished.
     pub when_done: String,
     pub menu_bar: bool,
-    pub menu_bar_speed: bool,
+    /// Green dot on the menu bar icon while something is downloading.
+    #[serde(alias = "menu_bar_speed")]
+    pub menu_bar_dot: bool,
     /// Sent with links Haul fetches on its own; the browser's own is used for links it sends.
     /// Empty means a current desktop Chrome.
     pub user_agent: String,
     pub open_at_login: bool,
+    /// "classic" (toolbar, per-download windows, completion dialog) or "modern".
+    pub layout: String,
+    /// Classic only: a window with Open / Open Folder when a download finishes.
+    pub completion_dialog: bool,
+    /// The user has seen "Haul keeps running in the menu bar" and asked not to again.
+    pub close_hint_seen: bool,
 }
 
 /// Some hosts refuse or slow down clients that don't look like a browser.
@@ -286,9 +297,12 @@ impl Default for Settings {
             schedule_stop: "07:00".into(),
             when_done: "nothing".into(),
             menu_bar: true,
-            menu_bar_speed: true,
+            menu_bar_dot: true,
             user_agent: String::new(),
             open_at_login: false,
+            layout: "classic".into(),
+            completion_dialog: true,
+            close_hint_seen: false,
         }
     }
 }
@@ -395,6 +409,10 @@ pub struct Manager {
 
 const WHEN_DONE_SECS: u64 = 60;
 const KEYCHAIN_SERVICE: &str = "Haul";
+const CLASSIC_W: f64 = 470.0;
+const CLASSIC_H: f64 = 330.0;
+const COMPLETE_W: f64 = 480.0;
+const COMPLETE_H: f64 = 170.0;
 
 /// After this many tries on its own, an offline download waits for the user.
 const MAX_AUTO_RETRIES: u32 = 30;
@@ -658,6 +676,7 @@ impl Manager {
             headers,
             needs_login: false,
             speed_limit_kbps: 0,
+            quiet_done: false,
         };
         let d = Download::new(rec);
         let snap = d.snapshot();
@@ -1033,8 +1052,12 @@ impl Manager {
                 Ok(()) => {
                     self.finished_some.store(true, Ordering::Release);
                     let r = d.rec.lock().clone();
-                    self.finish_progress_window(&r.id);
-                    if notify {
+                    if self.wants_completion_dialog(&r) {
+                        self.show_completion_window(&r);
+                    } else {
+                        self.finish_progress_window(&r.id);
+                    }
+                    if notify && !self.wants_completion_dialog(&r) {
                         self.notify("Download complete", &format!("{} — saved to {}", r.file_name, pretty_dir(&r.dir)));
                     }
                 }
@@ -1072,6 +1095,58 @@ impl Manager {
         let _ = self.app.notification().builder().title(title).body(body).show();
     }
 
+    fn classic(&self) -> bool {
+        self.settings.lock().layout == "classic"
+    }
+
+    fn wants_completion_dialog(&self, r: &Record) -> bool {
+        let s = self.settings.lock();
+        s.layout == "classic" && s.completion_dialog && !r.quiet_done
+    }
+
+    /// The progress window turns into the completion view on its own; this opens one if the
+    /// download had none (progress windows off, or the user closed it).
+    fn show_completion_window(&self, r: &Record) {
+        self.dismissed.lock().remove(&r.id);
+        let label = format!("dl-{}", r.id);
+        if self.app.get_webview_window(&label).is_some() {
+            return;
+        }
+        let (app, name) = (self.app.clone(), r.file_name.clone());
+        let pos = self.progress_window_position(0);
+        tauri::async_runtime::spawn(async move {
+            let mut b = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("popup.html".into()))
+                .title(&name)
+                .inner_size(COMPLETE_W, COMPLETE_H)
+                .resizable(false)
+                .maximizable(false)
+                .minimizable(false)
+                .always_on_top(true)
+                .accept_first_mouse(true);
+            if let Some((x, y)) = pos {
+                b = b.position(x, y);
+            }
+            if let Ok(w) = b.build() {
+                raise_briefly(w, false).await;
+            }
+        });
+    }
+
+    pub fn close_hint_seen(&self) -> bool {
+        self.settings.lock().close_hint_seen
+    }
+
+    pub fn mark_close_hint_seen(&self) {
+        self.settings.lock().close_hint_seen = true;
+        self.save_settings();
+    }
+
+    pub fn set_quiet_done(&self, id: &str, quiet: bool) -> Result<(), String> {
+        self.find(id)?.rec.lock().quiet_done = quiet;
+        self.save();
+        Ok(())
+    }
+
     fn open_progress_window(&self, d: &Download) {
         let (id, name) = {
             let r = d.rec.lock();
@@ -1087,23 +1162,26 @@ impl Manager {
         let stack = self.app.webview_windows().keys().filter(|l| l.starts_with("dl-")).count();
         let pos = self.progress_window_position(stack);
         let on_top = self.settings.lock().progress_window_on_top;
+        let (w, h) = self.progress_window_size();
         self.placed_at.lock().insert(label.clone(), Instant::now());
         let app = self.app.clone();
         // Built off the calling thread: creating a window from inside a sync command can deadlock.
         tauri::async_runtime::spawn(async move {
             let mut b = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("popup.html".into()))
                 .title(&name)
-                .inner_size(420.0, 176.0)
+                .inner_size(w, h)
                 .resizable(false)
                 .maximizable(false)
-                .always_on_top(on_top)
+                .always_on_top(true)
                 .focused(false)
                 // Without this the first click only activates the (unfocused) window.
                 .accept_first_mouse(true);
             if let Some((x, y)) = pos {
                 b = b.position(x, y);
             }
-            let _ = b.build();
+            if let Ok(w) = b.build() {
+                raise_briefly(w, on_top).await;
+            }
         });
     }
 
@@ -1116,28 +1194,32 @@ impl Manager {
         }
     }
 
+    fn progress_window_size(&self) -> (f64, f64) {
+        if self.classic() { (CLASSIC_W, CLASSIC_H) } else { (420.0, 176.0) }
+    }
+
     fn progress_window_position(&self, stack: usize) -> Option<(f64, f64)> {
-        const W: f64 = 420.0;
-        const H: f64 = 204.0; // 176 content + title bar
+        let (pw, content_h) = self.progress_window_size();
+        let ph = content_h + 28.0; // title bar
         const MARGIN: f64 = 16.0;
         let m = self.app.primary_monitor().ok()??;
         let sf = m.scale_factor();
         let wa = m.work_area();
         let (x0, y0) = (wa.position.x as f64 / sf, wa.position.y as f64 / sf);
         let (w, h) = (wa.size.width as f64 / sf, wa.size.height as f64 / sf);
-        let rows = (((h - MARGIN) / (H + 10.0)).floor() as usize).max(1);
+        let rows = (((h - MARGIN) / (ph + 10.0)).floor() as usize).max(1);
         let k = (stack % rows) as f64;
-        let step = H + 10.0;
+        let step = ph + 10.0;
         let (setting, last) = {
             let s = self.settings.lock();
             (s.progress_window_position.clone(), s.progress_window_last)
         };
-        let (right, bottom) = (x0 + w - W - MARGIN, y0 + h - H - MARGIN);
+        let (right, bottom) = (x0 + w - pw - MARGIN, y0 + h - ph - MARGIN);
         Some(match setting.as_str() {
             "top-left" => (x0 + MARGIN, y0 + MARGIN + k * step),
             "bottom-right" => (right, bottom - k * step),
             "bottom-left" => (x0 + MARGIN, bottom - k * step),
-            "center" => (x0 + (w - W) / 2.0 + k * 24.0, y0 + (h - H) / 2.0 + k * 24.0),
+            "center" => (x0 + (w - pw) / 2.0 + k * 24.0, y0 + (h - ph) / 2.0 + k * 24.0),
             "remember" if last.is_some() => {
                 let (x, y) = last.unwrap();
                 // Keep it on screen even if the display it was on is gone.
@@ -1748,6 +1830,16 @@ fn free_final_name(dir: &Path, name: &str) -> String {
 
 fn nearest_existing(p: &Path) -> Option<&Path> {
     p.ancestors().find(|a| a.exists())
+}
+
+/// Haul has no Dock icon, so macOS opens its windows behind the app in use. Opening on top and
+/// dropping back to a normal window keeps it in front without taking focus.
+async fn raise_briefly(w: tauri::WebviewWindow, stay_on_top: bool) {
+    if stay_on_top {
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _ = w.set_always_on_top(false);
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
